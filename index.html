@@ -14444,8 +14444,10 @@ Analyze my squad strictly under Kickbase rules:
                 <button class="btn sm" data-pm-bump="100000">+100k</button>
                 <button class="btn sm" data-pm-bump="500000">+500k</button>
                 <button class="btn sm" data-pm-bump="1000000">+1M</button>
+                ${hasAiAdvisorAccess() ? `
                 <button class="btn sm" data-pm-mw-mult="1" data-pm-bump="${mwInc1x}" ${mwInc1x > 0 ? `style="border-color:rgba(16,185,129,0.45);color:#34d399;font-weight:600"` : `disabled style="opacity:0.5"`} title="${mwInc1x > 0 ? `Add 1× 24h MW increase (+${ui.moneyFull(mwInc1x)})` : `No positive 24h MW increase (24h: ${signedMoney(raw24h)})`}">📈 ${t("+ MW Increase")} (${mwInc1x > 0 ? `+${money(mwInc1x)}` : signedMoney(raw24h)})</button>
                 <button class="btn sm" data-pm-mw-mult="2" data-pm-bump="${mwInc2x}" ${mwInc2x > 0 ? `style="border-color:rgba(56,189,248,0.45);color:#38bdf8;font-weight:600"` : `disabled style="opacity:0.5"`} title="${mwInc2x > 0 ? `Add 2× 24h MW increase (+${ui.moneyFull(mwInc2x)})` : `No positive 24h MW increase (24h: ${signedMoney(raw24h)})`}">🚀 ${t("+ 2× MW Increase")} (${mwInc2x > 0 ? `+${money(mwInc2x)}` : "–"})</button>
+                ` : ""}
               </div>
 
               <div style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between" id="pm-bid-budget-info">
@@ -15414,8 +15416,10 @@ Analyze my squad strictly under Kickbase rules:
         <div style="font-size:11px;color:var(--muted);margin-bottom:4px">Quick bump current input:</div>
         <div class="steps" style="flex-wrap:wrap">
           ${[50000, 100000, 250000, 500000, 1000000].map((inc) => `<button class="btn sm" data-bump="${inc}">+${inc >= 1000000 ? (inc / 1000000) + "M" : (inc / 1000) + "k"} €</button>`).join("")}
+          ${hasAiAdvisorAccess() ? `
           <button class="btn sm" data-mw-mult="1" data-bump="${mwInc1x}" ${mwInc1x > 0 ? `style="border-color:rgba(16,185,129,0.45);color:#34d399;font-weight:600"` : `disabled style="opacity:0.5"`} title="${mwInc1x > 0 ? `Add 1× 24h MW increase (+${ui.moneyFull(mwInc1x)})` : `No positive 24h MW increase (24h: ${signedMoney(raw24h)})`}">📈 ${t("+ MW Increase")} (${mwInc1x > 0 ? `+${money(mwInc1x)}` : signedMoney(raw24h)})</button>
           <button class="btn sm" data-mw-mult="2" data-bump="${mwInc2x}" ${mwInc2x > 0 ? `style="border-color:rgba(56,189,248,0.45);color:#38bdf8;font-weight:600"` : `disabled style="opacity:0.5"`} title="${mwInc2x > 0 ? `Add 2× 24h MW increase (+${ui.moneyFull(mwInc2x)})` : `No positive 24h MW increase (24h: ${signedMoney(raw24h)})`}">🚀 ${t("+ 2× MW Increase")} (${mwInc2x > 0 ? `+${money(mwInc2x)}` : "–"})</button>
+          ` : ""}
         </div>
         <div class="field"><label for="price">${isUpdate ? "Updated bid (€)" : "Your bid (€)"}</label><input class="input num" id="price" type="number" min="1" step="10000" value="${initialPrice}"></div>
         <div id="bid-info"></div>
