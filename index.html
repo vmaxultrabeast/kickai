@@ -280,8 +280,14 @@ dialog .x { border: 0; background: transparent; cursor: pointer; color: var(--mu
   .login { grid-template-columns: 1fr; gap: 28px; padding: 32px 20px; }
   .shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: static; height: auto; }
-  .main { padding: 20px; }
+  .main { padding: 20px; padding-bottom: 64px; }
   .grid-2 { grid-template-columns: 1fr; }
+  #kb-theme-switcher { left: auto; right: 14px; bottom: 12px; width: auto; min-width: 140px; }
+}
+@media (max-width: 640px) {
+  .pitch-wrap { padding: 14px 8px; overflow-x: auto; }
+  .pitch-row { gap: 4px; }
+  .pitch-card { min-width: 0; flex: 1 1 0; max-width: 110px; padding: 6px 4px; font-size: 11px; }
 }
 
 /* ---------- Lineup Pitch & Squad Management ---------- */
@@ -1765,6 +1771,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       this.baseUrl = baseUrl;
       this.fetch = fetchImpl || ((...a) => globalThis.fetch(...a));
       this.cache = new Map();
+      this.inFlight = new Map();
     }
 
     async _request(method, path, { body, params, auth = true } = {}) {
@@ -1802,10 +1809,21 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       let resp = null;
       let lastErr = null;
       for (const candidateUrl of candidates) {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
         try {
-          resp = await this.fetch(candidateUrl, fetchOpts);
+          const opts = controller ? { ...fetchOpts, signal: controller.signal } : fetchOpts;
+          const r = await this.fetch(candidateUrl, opts);
+          if (timer) clearTimeout(timer);
+          // If local proxy isn't running on a static localhost server (404/502/503), try next candidate
+          if (isLocal && candidateUrl.startsWith(window.location.origin) && [404, 502, 503, 504].includes(r.status) && candidates.length > 1) {
+            lastErr = new Error(`Local proxy HTTP ${r.status}`);
+            continue;
+          }
+          resp = r;
           break;
         } catch (err) {
+          if (timer) clearTimeout(timer);
           lastErr = err;
         }
       }
@@ -1834,12 +1852,21 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       const key = path + JSON.stringify(params || {});
       const hit = this.cache.get(key);
       if (hit && Date.now() - hit.t < ttl * 1000) return hit.v;
-      const v = await this._request("GET", path, { params });
-      this.cache.set(key, { t: Date.now(), v });
-      return v;
+      if (this.inFlight.has(key)) return this.inFlight.get(key);
+      const prom = this._request("GET", path, { params })
+        .then((v) => {
+          this.cache.set(key, { t: Date.now(), v });
+          return v;
+        })
+        .finally(() => {
+          this.inFlight.delete(key);
+        });
+      this.inFlight.set(key, prom);
+      return prom;
     }
     clearCache(prefix = "") {
       for (const k of [...this.cache.keys()]) if (k.startsWith(prefix)) this.cache.delete(k);
+      for (const k of [...this.inFlight.keys()]) if (k.startsWith(prefix)) this.inFlight.delete(k);
     }
 
     // --- Auth ---------------------------------------------------------------
@@ -1889,7 +1916,9 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
     managerSquad(l, m) { return this.get(`/v4/leagues/${l}/managers/${m}/squad`); }
     async managerTransfers(l, m) {
       try {
-        const seasonCutoffMs = new Date("2026-06-01T00:00:00Z").getTime();
+        const now = new Date();
+        const cutoffYear = now.getMonth() >= 5 ? now.getFullYear() : now.getFullYear() - 1;
+        const seasonCutoffMs = Date.UTC(cutoffYear, 5, 1);
         const first = await this.get(`/v4/leagues/${l}/managers/${m}/transfer`, { start: 0 });
         const items = (first && first.it) ? [...first.it] : [];
         if (items.length >= 20) {
@@ -2258,8 +2287,12 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
 
         return { ok: true, alreadyCollected, amount, data: res, message: alreadyCollected ? "Daily bonus was already collected for today." : "Kickbase: Daily login bonus collected!" };
       } catch (err) {
-        if (typeof store !== "undefined") store.set("kb.bonusDate", todayStr);
-        return { ok: true, alreadyCollected: true, message: "Kickbase: Bonus is already collected for today." };
+        if (err instanceof AuthError) throw err;
+        if (err instanceof KickbaseError && (err.status === 400 || err.status === 409)) {
+          if (typeof store !== "undefined") store.set("kb.bonusDate", todayStr);
+          return { ok: true, alreadyCollected: true, message: "Kickbase: Bonus is already collected for today." };
+        }
+        throw err;
       }
     }
   }
@@ -2408,8 +2441,8 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       image: KB.imageUrl ? KB.imageUrl(first(p, "pim")) : null,
       price: first(p, "prc") ?? null,
       expiresInS: exs !== undefined && exs !== null ? Number(exs) : null,
-      expiresInH: exs ? Math.round((exs / 3600) * 10) / 10 : null,
-      expiresAt: exs ? new Date(Date.now() + Number(exs) * 1000) : null,
+      expiresInH: exs !== undefined && exs !== null ? Math.round((Number(exs) / 3600) * 10) / 10 : null,
+      expiresAt: exs !== undefined && exs !== null ? new Date(Date.now() + Number(exs) * 1000) : null,
       seller: (first(p, "u") || {}).n || null,
       offers: first(p, "ofc") ?? null,
       myOfferId: offer.id,
@@ -2467,7 +2500,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
         playerId: String(x.pi),
         player: x.pn,
         color: playerColor(x.pi, x.pn),
-        image: KB.imageUrl ? KB.imageUrl(first(x, "pim", "purl", "i")) : null,
+        image: KB.imageUrl ? KB.imageUrl(first(x, "pim", "purl")) : null,
         type,
         buyer,
         seller,
@@ -2540,7 +2573,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
     for (const [id, g] of groupBy(season, "managerId")) {
       g.sort((a, b) => a.matchday - b.matchday);
       const pts = g.map((r) => r.points);
-      const played = pts.filter((p) => p > 0);
+      const played = pts.filter((p) => p !== 0);
       const avg = mean(played);
       const sd = std(played);
       const r = rankById.get(id) || {};
@@ -3724,7 +3757,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
     }
 
     if (typeof dateVal === "number" && dateVal < 1e8) return "";
-    if (typeof dateVal === "string" && /^\d+(\+\d+)?'?$/.test(dateVal.trim()) && Number(dateVal) < 1e8) return "";
+    if (typeof dateVal === "string" && /^\d+(\+\d+)?'?$/.test(dateVal.trim()) && parseInt(dateVal, 10) < 1e8) return "";
 
     let d = null;
     if (dateVal instanceof Date && !isNaN(dateVal.getTime())) {
@@ -3858,12 +3891,16 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       const sorted = [...rows];
       if (sortKey) sorted.sort((a, b) => {
         const x = a[sortKey], y = b[sortKey];
+        if (missing(x) && missing(y)) return 0;
         if (missing(x)) return 1; if (missing(y)) return -1;
         const r = typeof x === "string" ? x.localeCompare(y) : x - y;
         return desc ? -r : r;
       });
-      container.innerHTML = `<div class="table-wrap fade-in"><table class="data"><thead><tr>${cols.map((c) =>
-        `<th class="${KINDS[c.kind || "text"][1] ? "r" : ""}" data-k="${c.key}" title="${esc(t(c.title || ""))}">${esc(t(c.label))}${sortKey === c.key ? `<span class="sort">${desc ? "arrow_downward" : "arrow_upward"}</span>` : ""}</th>`).join("")}
+      container.innerHTML = `<div class="table-wrap fade-in"><table class="data"><thead><tr>${cols.map((c) => {
+        const [, right] = KINDS[c.kind || "text"] || KINDS.text;
+        const isRight = c.right !== undefined ? c.right : right;
+        return `<th class="${isRight ? "r" : ""}" data-k="${c.key}" title="${esc(t(c.title || ""))}">${esc(t(c.label))}${sortKey === c.key ? `<span class="sort">${desc ? "arrow_downward" : "arrow_upward"}</span>` : ""}</th>`;
+      }).join("")}
         </tr></thead><tbody>${sorted.length ? sorted.map((r, idx) => {
           const rCls = [opts.rowClass ? opts.rowClass(r) : "", opts.onRowClick ? "clickable-row" : ""].filter(Boolean).join(" ");
           const rTitle = opts.rowTitle ? opts.rowTitle(r) : (opts.onRowClick ? "Click to open" : "");
@@ -3882,7 +3919,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       container.querySelectorAll("th").forEach((th) => th.addEventListener("click", () => {
         const k = th.dataset.k; if (sortKey === k) desc = !desc; else { sortKey = k; desc = true; }
         if (opts.onSort) opts.onSort(sortKey, desc);
-        render();
+        if (!opts.manualSort) render();
       }));
       if (opts.onRowClick) {
         container.querySelectorAll("tbody tr[data-row-idx]").forEach((tr) => {
@@ -3907,6 +3944,13 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
     build(d.querySelector(".db"), close);
     d.showModal();
     return d;
+  }
+
+  function modal({ title = "", wide = false, bodyHTML = "", footHTML = "" } = {}) {
+    return dialog(title, (body, close) => {
+      body.innerHTML = `${bodyHTML}${footHTML ? `<div class="actions" style="margin-top:16px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">${footHTML}</div>` : ""}`;
+      body.querySelectorAll("[data-close]").forEach((btn) => btn.addEventListener("click", close));
+    }, { wide });
   }
 
   let toastTimer;
@@ -4003,7 +4047,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       };
     }
     if (prob === 5) {
-      const reason = p.status && p.status !== "Fit" ? p.status : (rawSt === 1 ? "Injured" : rawSt === 4 ? "Suspended" : t("Ruled out"));
+      const reason = p.status && p.status !== "Fit" ? p.status : (rawSt === 1 ? "Injured" : rawSt === 4 ? "Rehab" : (rawSt & 56 ? "Suspended" : t("Ruled out")));
       return {
         prob: 5,
         tier: "Ruled out",
@@ -4027,7 +4071,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
       stxt.includes("ruled out");
 
     if ((rawSt !== 0 && rawSt !== 2) || p.mdst === 8 || isRuledOutText) {
-      const reason = p.status || (rawSt === 1 ? "Injured" : rawSt === 4 ? "Suspended" : "Ruled out");
+      const reason = (p.status && p.status !== "Fit") ? p.status : (rawSt === 1 ? "Injured" : rawSt === 4 ? "Rehab" : (rawSt & 56 ? "Suspended" : t("Ruled out")));
       return {
         prob: 5,
         tier: "Ruled out",
@@ -4117,7 +4161,7 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
   }
 
   KB.ui = { t, esc, money, moneyFull, signedMoney, tone, int, fixed, formatMatchDay, h, kpis, section, pageHead, pos, icon,
-    loading, alert, table, dialog, toast, missing, pawn, playerColor: KB.playerColor, PLAYER_PALETTE: KB.PLAYER_PALETTE,
+    loading, alert, table, dialog, modal, toast, missing, pawn, playerColor: KB.playerColor, PLAYER_PALETTE: KB.PLAYER_PALETTE,
     FLAGS, flag, flagImg, getPredictionTier, lineupPredictionBadge };
 })(globalThis.KB = globalThis.KB || {});
 
@@ -4166,8 +4210,8 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
     if (!tip) { tip = document.createElement("div"); tip.className = "tooltip hidden"; document.body.appendChild(tip); }
     if (!html) { tip.classList.add("hidden"); return; }
     tip.innerHTML = html; tip.classList.remove("hidden");
-    const x = Math.min(ev.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
-    const y = Math.min(ev.clientY + 14, window.innerHeight - tip.offsetHeight - 8);
+    const x = Math.max(8, Math.min(ev.clientX + 14, window.innerWidth - tip.offsetWidth - 8));
+    const y = Math.max(8, Math.min(ev.clientY + 14, window.innerHeight - tip.offsetHeight - 8));
     tip.style.left = x + "px"; tip.style.top = y + "px";
   }
 
@@ -4182,8 +4226,13 @@ html[data-theme="pro-light"] .kb-theme-opt.active {
         sp.innerHTML = `<i style="background:${color}"></i>${KB.ui.esc(name)}`; legendEl.appendChild(sp); });
       container.appendChild(legendEl);
     }
-    const width = Math.max(320, container.clientWidth - 36);
-    const svg = s("svg", { class: "chart", viewBox: `0 0 ${width} ${height}`, height });
+    const width = container.clientWidth >= 120 ? Math.max(320, container.clientWidth - 36) : 680;
+    const svg = s("svg", {
+      class: "chart",
+      viewBox: `0 0 ${width} ${height}`,
+      preserveAspectRatio: "xMidYMid meet",
+      style: "width:100%;height:auto;display:block"
+    });
     container.appendChild(svg);
     if (legendEl) {
       legendEl.addEventListener("mouseover", (e) => { const n = e.target.closest("span")?.dataset.series; if (n) highlight(svg, n); });
@@ -4763,7 +4812,15 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
     return null;
   }
 
-  // Evaluate whether an active bid on market player `p` is already below Marktwert or at risk after the 22:00 CET update
+  function getMvUpdatesCrossed(p, nowMs = Date.now()) {
+    const expiryMs = getExpiryMs(p, nowMs);
+    if (expiryMs === null) return 0;
+    const nextUpdateMs = getNextMvUpdateMs(nowMs);
+    if (expiryMs <= nextUpdateMs) return 0;
+    return Math.min(3, 1 + Math.floor((expiryMs - nextUpdateMs) / 86400000));
+  }
+
+  // Evaluate whether an active bid on market player `p` is already below Marktwert or at risk after 1+ 22:00 CET updates
   function checkBidRisk(p, nowMs = Date.now()) {
     if (!p) return null;
     const bid = Number(p.myOfferPrice || 0);
@@ -4771,10 +4828,9 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
     const change24h = Number(p.change24h || 0);
     if (!(bid > 0) || !(mv > 0)) return null;
 
-    const expiryMs = getExpiryMs(p, nowMs);
-    const nextUpdateMs = getNextMvUpdateMs(nowMs);
-    const crossesUpdate = expiryMs !== null && expiryMs > nextUpdateMs;
-    const projectedGain = (crossesUpdate && change24h > 0) ? Math.round(change24h) : 0;
+    const updatesCrossed = getMvUpdatesCrossed(p, nowMs);
+    const crossesUpdate = updatesCrossed > 0;
+    const projectedGain = (updatesCrossed > 0 && change24h > 0) ? Math.round(updatesCrossed * change24h) : 0;
     const projectedMv = mv + projectedGain;
 
     if (bid < mv) {
@@ -4790,6 +4846,7 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
         marketValue: mv,
         change24h,
         crossesUpdate,
+        updatesCrossed,
         projectedMv,
         shortfall,
         suggestedBid,
@@ -4810,6 +4867,7 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
         marketValue: mv,
         change24h,
         crossesUpdate,
+        updatesCrossed,
         projectedMv,
         shortfall: projectedShortfall,
         suggestedBid,
@@ -5145,11 +5203,12 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
 
   const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes cache
 
-  function getSquadFingerprint({ budget, squad = [], startingXI = [], formation = "" }) {
-    const squadSig = squad.map((p) => `${p.id}:${p.rawStatus || 0}:${Math.round((p.marketValue || 0) / 100000)}`).sort().join("|");
-    const startersSig = startingXI.map((p) => p.id || p).sort().join(",");
+  function getSquadFingerprint({ budget, squad = [], startingXI = [], market = [], formation = "" }) {
+    const squadSig = squad.map((p) => `${p.id}:${p.rawStatus || 0}:${Math.round((p.marketValue || 0) / 100000)}:${Math.round((p.change24h || 0) / 50000)}`).sort().join("|");
+    const startersSig = startingXI.map((p) => String(p.id || p)).sort().join(",");
+    const bidsSig = (market || []).filter((p) => Number(p.myOfferPrice || 0) > 0).map((p) => `${p.id}:${Math.round(Number(p.myOfferPrice) / 10000)}`).sort().join(",");
     const budgetRound = Math.round((budget || 0) / 50000);
-    return `${formation}_${startersSig}_${squadSig}_${budgetRound}`;
+    return `${formation}_${startersSig}_${squadSig}_${bidsSig}_${budgetRound}`;
   }
 
   // Full AI Analysis (supports Antigravity Local Quota, Google Gemini API Key, or Built-in Rule Engine)
@@ -5162,13 +5221,15 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
       return fb;
     }
 
-    const currentFp = getSquadFingerprint({ budget, squad, startingXI, formation });
+    const curLang = (globalThis.KB && globalThis.KB.i18n) ? globalThis.KB.i18n.getLang() : "de";
+    const currentFp = getSquadFingerprint({ budget, squad, startingXI, market, formation });
     const activeModelTag = provider === "antigravity" ? getAgyModel() : getModel();
-    const cacheKey = `kb.ai_cache_kb_only.${leagueId || "default"}.${provider}.${activeModelTag}`;
+    const cacheKey = `kb.ai_cache_kb_only.${leagueId || "default"}.${curLang}.${provider}.${activeModelTag}`;
 
     if (!force) {
       try {
-        const cached = (typeof store !== "undefined") ? store.get(cacheKey) : null;
+        const rawCached = localStorage.getItem(cacheKey);
+        const cached = rawCached ? JSON.parse(rawCached) : null;
         if (cached && cached.timestamp && cached.data) {
           const age = Date.now() - cached.timestamp;
           if (age < CACHE_TTL_MS && cached.fingerprint === currentFp) {
@@ -5184,7 +5245,6 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
 
     const model = getModel();
     const agyModel = getAgyModel();
-    const curLang = (globalThis.KB && globalThis.KB.i18n) ? globalThis.KB.i18n.getLang() : "de";
     const langInstruction = curLang === "de"
       ? "WICHTIG: Antworte KOMPLETT auf Deutsch! Alle Texte in summary, alerts[].message, lineupChanges[].reason, buyRecommendations[].reason, sellRecommendations[].reason und financialStrategy MÜSSEN fließend und natürlich auf Deutsch formuliert sein."
       : "IMPORTANT: Output the JSON summary, alerts messages, financialStrategy, and reasons in English.";
@@ -5345,7 +5405,15 @@ Analyze my squad strictly under Kickbase rules:
       if (!text) throw new Error("Gemini returned empty response.");
     }
 
-    const parsed = JSON.parse(text);
+    let cleanJsonText = String(text || "").trim();
+    const fenceMatch = cleanJsonText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch) cleanJsonText = fenceMatch[1].trim();
+    const firstBrace = cleanJsonText.indexOf("{");
+    const lastBrace = cleanJsonText.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      cleanJsonText = cleanJsonText.slice(firstBrace, lastBrace + 1);
+    }
+    const parsed = JSON.parse(cleanJsonText);
     // Merge deterministic automation, bid-risk, & cash-cow safeguards from local engine
     const localPlan = analyzeFallback({ budget, squad, startingXI, bench, market, formation });
     if (!parsed.holdRecommendations || !parsed.holdRecommendations.length) {
@@ -5360,30 +5428,69 @@ Analyze my squad strictly under Kickbase rules:
       parsed.alerts = [...missingBidAlerts, ...existingAlerts];
     }
     parsed.automationMeta = localPlan.automationMeta;
-    parsed.expectedAvgPoints = localPlan.expectedAvgPoints;
-    // Sanitize sellRecommendations: if a player has change24h > 0 and budget >= 0, remove false "losing value" sells
+
+    // Validate parsed.startingXI (must be 11 unique squad IDs matching a legal formation)
+    const squadById = new Map(squad.map((p) => [String(p.id), p]));
+    const rawXI = Array.isArray(parsed.startingXI) ? [...new Set(parsed.startingXI.map((id) => String(id)))] : [];
+    const xiPlayers = rawXI.map((id) => squadById.get(id)).filter(Boolean);
+    let xiValid = false;
+    if (xiPlayers.length === 11) {
+      const g = xiPlayers.filter((p) => p.position === "GK").length;
+      const d = xiPlayers.filter((p) => p.position === "DEF").length;
+      const m = xiPlayers.filter((p) => p.position === "MID").length;
+      const f = xiPlayers.filter((p) => p.position === "FWD").length;
+      const formKey = `${d}-${m}-${f}`;
+      if (g === 1 && FORMATIONS[formKey]) {
+        xiValid = true;
+        parsed.startingXI = xiPlayers.map((p) => String(p.id));
+        parsed.recommendedFormation = formKey;
+      }
+    }
+    if (!xiValid) {
+      parsed.startingXI = (localPlan.startingXI || []).map((id) => String(id));
+      parsed.recommendedFormation = localPlan.recommendedFormation || formation;
+    }
+    const finalXIPlayers = parsed.startingXI.map((id) => squadById.get(String(id))).filter(Boolean);
+    parsed.expectedAvgPoints = Math.round(finalXIPlayers.reduce((sum, p) => sum + Number(p.avgPoints || 0), 0));
+
+    if (Array.isArray(parsed.lineupChanges)) {
+      parsed.lineupChanges = parsed.lineupChanges.map((c) => ({
+        ...c,
+        playerId: c.playerId !== undefined && c.playerId !== null ? String(c.playerId) : "",
+        replacementId: c.replacementId !== undefined && c.replacementId !== null ? String(c.replacementId) : ""
+      }));
+    }
+    if (Array.isArray(parsed.holdRecommendations)) {
+      parsed.holdRecommendations = parsed.holdRecommendations.map((h) => ({
+        ...h,
+        playerId: String(h.playerId)
+      }));
+    }
+    // Sanitize sellRecommendations: must be in squad, and if change24h > 0 and budget >= 0, remove false "losing value" sells
     if (Array.isArray(parsed.sellRecommendations)) {
-      parsed.sellRecommendations = parsed.sellRecommendations.filter((s) => {
-        const sp = squad.find((x) => x.id === String(s.playerId));
-        if (sp && (sp.change24h || 0) > 0 && budget >= 0) {
-          return false;
-        }
-        if (sp) {
+      parsed.sellRecommendations = parsed.sellRecommendations
+        .map((s) => ({ ...s, playerId: String(s.playerId) }))
+        .filter((s) => {
+          const sp = squadById.get(s.playerId);
+          if (!sp) return false;
+          if ((sp.change24h || 0) > 0 && budget >= 0) {
+            return false;
+          }
           s.change24h = sp.change24h;
           s.marketValue = sp.marketValue;
-        }
-        return true;
-      });
+          return true;
+        });
     }
-    // Enrich buyRecommendations with smart bid amounts & strictly exclude rival manager listings
+    // Enrich buyRecommendations with smart bid amounts & strictly restrict to real Kickbase-listed market players
     if (Array.isArray(parsed.buyRecommendations)) {
       parsed.buyRecommendations = parsed.buyRecommendations
+        .map((b) => ({ ...b, playerId: String(b.playerId) }))
         .filter((b) => {
-          const mp = market.find((x) => x.id === String(b.playerId));
-          return !mp || (!mp.seller && !mp.isMine);
+          const mp = market.find((x) => String(x.id) === b.playerId);
+          return Boolean(mp && !mp.seller && !mp.isMine);
         })
         .map((b) => {
-          const mp = market.find((x) => x.id === String(b.playerId));
+          const mp = market.find((x) => String(x.id) === b.playerId);
           const basePrice = Math.ceil(mp?.price || b.price || mp?.marketValue || 0);
           const mwGain = Math.max(0, Math.round(mp?.change24h ?? b.trend ?? 0));
           return {
@@ -5404,9 +5511,7 @@ Analyze my squad strictly under Kickbase rules:
     parsed.provider = provider;
     parsed.fromCache = false;
     try {
-      if (typeof store !== "undefined") {
-        store.set(cacheKey, { timestamp: Date.now(), fingerprint: currentFp, data: parsed });
-      }
+      localStorage.setItem(cacheKey, JSON.stringify({ timestamp: Date.now(), fingerprint: currentFp, data: parsed }));
     } catch (_) {}
     return parsed;
   }
@@ -5521,6 +5626,7 @@ ${activeBidsText}
     scorePlayerForLineup,
     getNextMvUpdateMs,
     getExpiryMs,
+    getMvUpdatesCrossed,
     checkBidRisk,
     scanMarketBidRisks,
     chat,
@@ -5618,6 +5724,7 @@ ${activeBidsText}
     } catch (e) {}
     store.set("kb.session", session, remember);
     S.session = session;
+    S.meName = "";
     S.api = new KB.KickbaseAPI(session.token, { userId: session.userId });
     boot();
   }
@@ -5628,7 +5735,7 @@ ${activeBidsText}
       Object.keys(localStorage).filter((k) => k.startsWith("kb.demo") || k.startsWith("kb.lineup")).forEach((k) => localStorage.removeItem(k));
       sessionStorage.clear();
     } catch (e) {}
-    S.session = null; S.api = null; S.leagues = []; S.leagueId = null;
+    S.session = null; S.api = null; S.leagues = []; S.leagueId = null; S.meName = "";
     renderLogin(message);
   }
 
@@ -5890,7 +5997,7 @@ ${activeBidsText}
           ` : ""}
           <div class="row"><button class="btn sm" id="refresh">${ui.icon("refresh")} ${t("Refresh")}</button>
             <button class="btn sm" id="logout">${ui.icon("logout")} ${t("Log out")}</button></div>
-          <div class="side-foot">v${VERSION} · ${t("v0.5.0 · Unofficial · Data from the Kickbase API")}</div>
+          <div class="side-foot">${t("v0.5.0 · Unofficial · Data from the Kickbase API")}</div>
         </aside>
         <main class="main">
           <nav class="nav">${PAGES.filter(([k]) => k !== "advisor" || hasAiAdvisorAccess()).map(([k, i, l]) => `<button data-page="${k}" class="${k === S.page ? "active" : ""}">${ui.icon(i)} ${t(l)}</button>`).join("")}</nav>
@@ -6164,7 +6271,8 @@ ${activeBidsText}
     if (!imgUrl) return;
     if (S.session && S.session.userImage !== imgUrl) {
       S.session.userImage = imgUrl;
-      store.set("kb.session", S.session);
+      const persist = localStorage.getItem("kb.session") !== null;
+      store.set("kb.session", S.session, persist);
     }
     const el = document.getElementById("user-avatar");
     if (!el) return;
@@ -6185,7 +6293,8 @@ ${activeBidsText}
         S.meName = mine.name;
         if (S.session && S.session.userName !== mine.name) {
           S.session.userName = mine.name;
-          store.set("kb.session", S.session);
+          const persist = localStorage.getItem("kb.session") !== null;
+          store.set("kb.session", S.session, persist);
         }
         const nameEl = document.querySelector(".user-name");
         if (nameEl && !nameEl.textContent.trim()) {
@@ -7598,7 +7707,7 @@ ${activeBidsText}
 
   async function fetchPlayerMvHistory(leagueId, playerId) {
     if (!playerId) return { list: [], latestMv: null };
-    const cacheKey = `${playerId}_mv_data`;
+    const cacheKey = `${leagueId}_${playerId}_mv_data`;
     if (playerHistCache.has(cacheKey)) {
       return playerHistCache.get(cacheKey);
     }
@@ -7620,9 +7729,7 @@ ${activeBidsText}
         playerHistCache.set(cacheKey, res);
         return res;
       } catch (e) {
-        const res = { list: [], latestMv: null, trp: null, prlo: null };
-        playerHistCache.set(cacheKey, res);
-        return res;
+        return { list: [], latestMv: null, trp: null, prlo: null };
       } finally {
         playerHistInFlight.delete(cacheKey);
       }
@@ -7687,15 +7794,26 @@ ${activeBidsText}
 
   function parseCashInputEur(rawVal) {
     if (rawVal === null || rawVal === undefined) return null;
-    const str = String(rawVal).trim().replace(/\s+/g, "").replace(/€/g, "").replace(/,/g, ".");
-    if (!str) return null;
-    const isM = /m(io)?$/i.test(str);
-    const isK = /k$/i.test(str);
-    const num = parseFloat(str.replace(/[^0-9.-]/g, ""));
+    const rawStr = String(rawVal).trim().replace(/\s+/g, "").replace(/€/g, "");
+    if (!rawStr) return null;
+    const isM = /m(io)?$/i.test(rawStr);
+    const isK = /k$/i.test(rawStr);
+    let numPart = rawStr.replace(/(m(io)?|k)$/i, "");
+    const hasThousandsSep = /^-?\d{1,3}([.,]\d{3})+$/.test(numPart);
+    if (hasThousandsSep) {
+      numPart = numPart.replace(/[.,]/g, "");
+    } else if (/^-?\d{1,3}(\.\d{3})+,\d+$/.test(numPart)) {
+      numPart = numPart.replace(/\./g, "").replace(",", ".");
+    } else if (/^-?\d{1,3}(,\d{3})+\.\d+$/.test(numPart)) {
+      numPart = numPart.replace(/,/g, "");
+    } else {
+      numPart = numPart.replace(/,/g, ".");
+    }
+    const num = parseFloat(numPart.replace(/[^0-9.-]/g, ""));
     if (isNaN(num)) return null;
     if (isM) return Math.round(num * 1e6);
     if (isK) return Math.round(num * 1e3);
-    if (num !== 0 && Math.abs(num) < 1000) return Math.round(num * 1e6);
+    if (!hasThousandsSep && num !== 0 && Math.abs(num) < 250) return Math.round(num * 1e6);
     return Math.round(num);
   }
 
@@ -7710,7 +7828,9 @@ ${activeBidsText}
     leagueId = "",
     customBaseEquity = null
   }) {
-    const seasonCutoffMs = new Date("2026-06-01T00:00:00Z").getTime();
+    const nowDt = new Date();
+    const cutoffYear = nowDt.getMonth() >= 5 ? nowDt.getFullYear() : nowDt.getFullYear() - 1;
+    const seasonCutoffMs = Date.UTC(cutoffYear, 5, 1);
     const seasonTransfers = (transfers || []).filter((tr) => {
       if (!tr || !tr.date) return true;
       const ts = tr.date instanceof Date ? tr.date.getTime() : new Date(tr.date).getTime();
@@ -7736,11 +7856,20 @@ ${activeBidsText}
       if (posCounts.MID < 2) needsList.push(`MID (${posCounts.MID}/2)`);
       if (posCounts.FWD < 1) needsList.push("FWD");
 
-      // Manager transfers in current season
-      const mTransfers = seasonTransfers.filter((tr) =>
-        String(tr.managerId) === mId ||
-        (mName && (tr.manager === mName || tr.buyer === mName || tr.seller === mName))
+      // Manager transfers in current season (strictly own ledger entries, deduplicated so P2P trades are never double-counted)
+      const rawMgrTransfers = seasonTransfers.filter((tr) =>
+        (mId && tr.managerId && String(tr.managerId) === mId) ||
+        (!tr.managerId && mName && tr.manager === mName)
       );
+      const seenMgrTr = new Set();
+      const mTransfers = [];
+      for (const tr of rawMgrTransfers) {
+        const tsMin = tr.date ? Math.round(+new Date(tr.date) / 60000) : 0;
+        const sig = `${String(tr.playerId || "")}|${tr.type}|${Math.round(Number(tr.price || 0))}|${tsMin}`;
+        if (seenMgrTr.has(sig)) continue;
+        seenMgrTr.add(sig);
+        mTransfers.push(tr);
+      }
 
       // Compute Squad Cost Basis (exact cash invested in currently owned players)
       let squadCostBasis = 0;
@@ -7748,7 +7877,7 @@ ${activeBidsText}
       const squadBreakdown = mSquad.map((p) => {
         const pid = String(p.id || "");
         const mv = Number(p.marketValue || 0);
-        const mvHist = pid ? playerHistCache.get(`${pid}_mv_data`) : null;
+        const mvHist = pid ? playerHistCache.get(`${leagueId}_${pid}_mv_data`) : null;
 
         // 1. Check latest Buy transfer for this player by this manager
         const pBuys = mTransfers.filter((tr) =>
@@ -7881,7 +8010,7 @@ ${activeBidsText}
       let bidCountN = 0;
 
       mBuys.forEach((tr) => {
-        const mvHist = playerHistCache.get(`${tr.playerId}_mv_data`);
+        const mvHist = playerHistCache.get(`${leagueId}_${tr.playerId}_mv_data`);
         const isFromKb = !tr.isUserTransfer && (tr.counterpart === "Kickbase" || tr.seller === "Kickbase" || !tr.seller);
         const histMw = findHistoricalMw(mvHist, tr.date, tr.price, isFromKb);
         const refMw = histMw || tr.marketValueAtSale || null;
@@ -7982,6 +8111,7 @@ ${activeBidsText}
       r.squadCount = item.mSquad.length;
       r.posCounts = item.posCounts;
       r.needsList = item.needsList;
+      r.needsCount = item.needsList ? item.needsList.length : 0;
       r.squadCostBasis = item.squadCostBasis;
       r.unrealizedSquadGain = item.unrealizedSquadGain;
       r.realizedProfit = item.realizedProfit;
@@ -8306,21 +8436,24 @@ ${activeBidsText}
 
     const bindCashAuditTriggers = (rootEl, onRefresh) => {
       if (!rootEl) return;
-      rootEl.querySelectorAll(".rival-cash-trigger").forEach((trig) => {
-        trig.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const mId = trig.dataset.mgrId;
-          const row = sum.find((x) => String(x.managerId) === String(mId));
-          if (row) {
-            openRivalCashAuditModal(row, ctx.l, (newEquity) => {
-              if (newEquity !== undefined) customBaseEquity = newEquity;
-              else customBaseEquity = store.get(`kb.rivalBaseEquity.${ctx.l}`, null);
-              computeRivalIntel(customBaseEquity);
-              renderSummaryTable();
-              if (typeof onRefresh === "function") onRefresh();
-            });
-          }
-        });
+      rootEl._cashAuditOnRefresh = onRefresh;
+      if (rootEl._cashAuditBound) return;
+      rootEl._cashAuditBound = true;
+      rootEl.addEventListener("click", (ev) => {
+        const trig = ev.target.closest(".rival-cash-trigger");
+        if (!trig || !rootEl.contains(trig)) return;
+        ev.stopPropagation();
+        const mId = trig.dataset.mgrId;
+        const row = sum.find((x) => String(x.managerId) === String(mId));
+        if (row) {
+          openRivalCashAuditModal(row, ctx.l, (newEquity) => {
+            if (newEquity !== undefined) customBaseEquity = newEquity;
+            else customBaseEquity = store.get(`kb.rivalBaseEquity.${ctx.l}`, null);
+            computeRivalIntel(customBaseEquity);
+            renderSummaryTable();
+            if (typeof rootEl._cashAuditOnRefresh === "function") rootEl._cashAuditOnRefresh();
+          });
+        }
       });
     };
 
@@ -8337,7 +8470,7 @@ ${activeBidsText}
         const squadPids = (d.squads || []).map((p) => p.id).filter(Boolean);
         const trPids = (d.transfers || []).filter((tr) => tr.type === "Buy" || tr.buyer).map((tr) => tr.playerId).filter(Boolean);
         const allPids = [...new Set([...squadPids, ...trPids])];
-        const missing = allPids.filter((pid) => !playerHistCache.has(`${pid}_mv_data`));
+        const missing = allPids.filter((pid) => !playerHistCache.has(`${ctx.l}_${pid}_mv_data`));
         if (!missing.length) return;
         const chunkSize = 10;
         for (let i = 0; i < missing.length; i += chunkSize) {
@@ -8495,7 +8628,7 @@ ${activeBidsText}
             }
           },
           {
-            key: "needsList",
+            key: "needsCount",
             label: "Positions (GK/DEF/MID/FWD)",
             fmt: (_, r) => {
               const pc = r.posCounts || { GK: 0, DEF: 0, MID: 0, FWD: 0 };
@@ -8648,7 +8781,7 @@ ${activeBidsText}
         const squadPids = (d.squads || []).map((p) => p.id).filter(Boolean);
         const trPids = (d.transfers || []).filter((t) => t.type === "Buy" || t.buyer).map((t) => t.playerId).filter(Boolean);
         const pids = [...new Set([...squadPids, ...trPids])];
-        const missing = pids.filter((pid) => !playerHistCache.has(`${pid}_mv_data`));
+        const missing = pids.filter((pid) => !playerHistCache.has(`${ctx.l}_${pid}_mv_data`));
         if (!missing.length) return;
         const chunkSize = 10;
         for (let i = 0; i < missing.length; i += chunkSize) {
@@ -8830,6 +8963,28 @@ ${activeBidsText}
 
         const transfersByDayIdx = bucketTransfersByDay(myTransfers, dayTimestamps);
 
+        // Map completed matchday point payouts (points * €1,000) onto their Sunday payout days so historical cash doesn't overstate past balances
+        const payoutByDayIdx = new Map();
+        const completedMds = myPerf
+          .filter((r) => Number(r.points || 0) > 0 && r.matchday)
+          .sort((a, b) => Number(b.matchday) - Number(a.matchday));
+        if (completedMds.length) {
+          const latestMdNum = Number(completedMds[0].matchday);
+          // Find most recent Sunday UTC <= today
+          const lastTs = dayTimestamps[dayTimestamps.length - 1];
+          const lastDow = new Date(lastTs).getUTCDay(); // 0 = Sun
+          const latestSundayTs = lastTs - (lastDow * 86400000);
+          const minTs = dayTimestamps[0];
+          const maxIdx = dayTimestamps.length - 1;
+          for (const md of completedMds) {
+            const weeksAgo = Math.max(0, latestMdNum - Number(md.matchday));
+            const payoutTs = latestSundayTs - (weeksAgo * 7 * 86400000);
+            if (payoutTs < minTs) continue;
+            const dIdx = Math.min(maxIdx, Math.max(0, Math.floor((payoutTs - minTs) / 86400000)));
+            payoutByDayIdx.set(dIdx, (payoutByDayIdx.get(dIdx) || 0) + Math.round(Number(md.points || 0) * 1000));
+          }
+        }
+
         const pointsTotal = [];
         const pointsTv = [];
         const pointsCash = [];
@@ -8849,7 +9004,7 @@ ${activeBidsText}
             runningBudget = myBudget;
           } else {
             for (const pid of currentOwned) {
-              const hist = playerHistCache.get(`${pid}_mv_data`);
+              const hist = playerHistCache.get(`${ctx.l}_${pid}_mv_data`);
               const sqP = mySquad.find((p) => String(p.id) === pid);
               const transP = myTransfers.find((t) => String(t.playerId) === pid);
               const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
@@ -8885,6 +9040,10 @@ ${activeBidsText}
               if (pid) currentOwned.add(pid);
               runningBudget -= price;
             }
+          }
+          const mdPayout = payoutByDayIdx.get(i) || 0;
+          if (mdPayout > 0) {
+            runningBudget -= mdPayout;
           }
         }
 
@@ -9000,7 +9159,7 @@ ${activeBidsText}
               dayTv = officialTv;
             } else {
               for (const pid of currentOwned) {
-                const hist = playerHistCache.get(`${pid}_mv_data`);
+                const hist = playerHistCache.get(`${ctx.l}_${pid}_mv_data`);
                 const sqP = mSquad.find((p) => String(p.id) === pid);
                 const transP = mTransfers.find((t) => String(t.playerId) === pid);
                 const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
@@ -9211,7 +9370,7 @@ ${activeBidsText}
           if (!key) return null;
           if (!byPid.has(key)) {
             const sqInfo = playerInfoMap.get(key) || {};
-            const mvHist = playerHistCache.get(`${key}_mv_data`);
+            const mvHist = playerHistCache.get(`${ctx.l}_${key}_mv_data`);
             const name = fallbackName || sqInfo.name || fallbackObj.player || fallbackObj.name || key;
             const pos = fallbackObj.position || sqInfo.position || "?";
             const color = fallbackObj.color || sqInfo.color || KB.playerColor(key || name);
@@ -9338,11 +9497,11 @@ ${activeBidsText}
 
       function enrichRows(list) {
         return list.map((t) => {
-          const mvHist = playerHistCache.get(`${t.playerId}_mv_data`);
+          const mvHist = playerHistCache.get(`${ctx.l}_${t.playerId}_mv_data`);
           const currentMv = squadMvMap.get(String(t.playerId)) || (mvHist ? mvHist.latestMv : null) || null;
           const isFromKickbase = !t.isUserTransfer && (t.counterpart === "Kickbase" || t.seller === "Kickbase" || !t.seller);
           const histMw = findHistoricalMw(mvHist, t.date, t.price, isFromKickbase);
-          const mwAtSale = histMw || (t.date && Math.abs(Date.now() - new Date(t.date).getTime()) < 24 * 3600 * 1000 ? ((isFromKickbase && t.price && currentMv && currentMv > t.price) ? t.price : (currentMv || t.marketValueAtSale)) : (playerHistCache.has(`${t.playerId}_mv_data`) ? ((isFromKickbase && t.price && t.marketValueAtSale && t.marketValueAtSale > t.price) ? t.price : (t.marketValueAtSale || currentMv)) : null));
+          const mwAtSale = histMw || (t.date && Math.abs(Date.now() - new Date(t.date).getTime()) < 24 * 3600 * 1000 ? ((isFromKickbase && t.price && currentMv && currentMv > t.price) ? t.price : (currentMv || t.marketValueAtSale)) : (playerHistCache.has(`${ctx.l}_${t.playerId}_mv_data`) ? ((isFromKickbase && t.price && t.marketValueAtSale && t.marketValueAtSale > t.price) ? t.price : (t.marketValueAtSale || currentMv)) : null));
           const mgrAction = selectedManager !== "ALL"
             ? (t.buyer === selectedManager ? "BUY" : (t.seller === selectedManager ? "SELL" : ""))
             : "";
@@ -9444,7 +9603,7 @@ ${activeBidsText}
       async function ensureManagerPlayerHistories(mgrName) {
         if (!mgrName) return;
         const pool = buildManagerPlayerPool(mgrName);
-        const missingPids = pool.map((p) => p.id).filter((pid) => pid && !playerHistCache.has(`${pid}_mv_data`));
+        const missingPids = pool.map((p) => p.id).filter((pid) => pid && !playerHistCache.has(`${ctx.l}_${pid}_mv_data`));
         if (!missingPids.length) return;
         loadingChartMgr = mgrName;
         const chunkSize = 8;
@@ -9629,7 +9788,7 @@ ${activeBidsText}
             const annotations = [];
 
             activePlayers.forEach((p) => {
-              const mvData = playerHistCache.get(`${p.id}_mv_data`);
+              const mvData = playerHistCache.get(`${ctx.l}_${p.id}_mv_data`);
               const rawList = mvData?.list || [];
               let pts = rawList
                 .filter((pt) => pt.timestamp >= cutoffMs)
@@ -10010,7 +10169,7 @@ ${activeBidsText}
         const chunkSize = 8;
         let anyLoaded = false;
         for (let i = 0; i < pids.length; i += chunkSize) {
-          const chunk = pids.slice(i, i + chunkSize).filter((pid) => !playerHistCache.has(`${pid}_mv_data`));
+          const chunk = pids.slice(i, i + chunkSize).filter((pid) => !playerHistCache.has(`${ctx.l}_${pid}_mv_data`));
           if (!chunk.length) continue;
           await Promise.all(chunk.map((pid) => fetchPlayerMvHistory(ctx.l, pid)));
           anyLoaded = true;
@@ -10267,7 +10426,9 @@ ${activeBidsText}
     });
 
     // Main draw loop
+    let drawSeq = 0;
     const draw = async () => {
+      const seq = ++drawSeq;
       // 1. Update Manager strip
       const mgrStrip = el.querySelector("#mgr-strip");
       if (mgrStrip) {
@@ -10324,7 +10485,7 @@ ${activeBidsText}
       if (chips) {
         const pickedActive = S.picked.map((id) => pool.get(id)).filter(Boolean);
         chips.innerHTML = pickedActive.map((p) => {
-          const pCol = managerColors[p.manager] || p.color || playerColor(p);
+          const pCol = managerColors[p.manager] || p.color || KB.playerColor(p);
           return `
             <span class="chip" style="border-color:${pCol};background:rgba(255,255,255,0.04)">
               <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pCol};box-shadow:0 0 6px ${pCol};margin-right:4px"></span>
@@ -10461,8 +10622,9 @@ ${activeBidsText}
             return { p, ...res };
           }));
           hist.push(...chunkResults);
+          if (ctx.stale() || seq !== drawSeq) return;
         }
-        if (ctx.stale()) return;
+        if (ctx.stale() || seq !== drawSeq) return;
 
         // Build purchase annotations for charts.line
         const annotations = [];
@@ -10478,7 +10640,7 @@ ${activeBidsText}
                 y: p.purchasePrice,
                 title: `${p.name} Purchase`,
                 label: `🛒 €${(p.purchasePrice / 1e6).toFixed(1)}M`,
-                color: p.color || playerColor(p),
+                color: p.color || KB.playerColor(p),
                 sub: `Paid: ${money(p.purchasePrice)} · Profit: ${signedMoney(p.profit)} (${p.profitPct > 0 ? "+" : ""}${p.profitPct}%) · From: ${esc(p.buyCounterpart || "Kickbase")}`
               });
             }
@@ -10560,7 +10722,7 @@ ${activeBidsText}
           annotations,
           series: hist.map((h) => ({
             name: h.p.name,
-            color: h.p.color || playerColor(h.p),
+            color: h.p.color || KB.playerColor(h.p),
             points: h.mv.map((r) => ({ x: r.date, y: r.marketValue }))
           }))
         });
@@ -10572,7 +10734,7 @@ ${activeBidsText}
           label: p.name,
           pos: p.position,
           group: p.manager,
-          color: managerColors[p.manager] || p.color || playerColor(p),
+          color: managerColors[p.manager] || p.color || KB.playerColor(p),
           player: p
         }));
 
@@ -10587,7 +10749,7 @@ ${activeBidsText}
           yLabel: "Average Points (Ø pts)",
           showLabels: filtered.length <= 25,
           onPointClick: (pt) => {
-            if (pt.player) openPlayerModal(ctx, pt.player, { squad: filtered });
+            if (pt.player) openPlayerModal(ctx, pt.player, { squad: mySquad, market: marketPlayers });
           }
         });
 
@@ -10603,7 +10765,7 @@ ${activeBidsText}
           yFmt: ui.int,
           series: latest.map((h) => ({
             name: h.p.name,
-            color: h.p.color || playerColor(h.p),
+            color: h.p.color || KB.playerColor(h.p),
             values: days.map((x) => (h.perf.find((r) => r.matchday === x) || {}).points || 0)
           }))
         });
@@ -11894,16 +12056,8 @@ ${activeBidsText}
         ui.table(tContainer, pageRows, tableCols, {
           sort: curSort,
           desc: curDesc,
-          rowClass: (r) => (r.isMine ? "me" : (r.isOnMarket ? "tr-user-deal" : "")),
-          onRowClick: (r) => openPlayerModal(ctx, r, { budget, market, squad: mySquad }),
-          rowTitle: (r) => `Click to view player stats & MW history for ${r.name}`
-        });
-
-        // Reconnect header sorting clicks to our paginated controller
-        tContainer.querySelectorAll("th[data-k]").forEach((th) => {
-          th.onclick = (e) => {
-            e.stopPropagation();
-            const k = th.dataset.k;
+          manualSort: true,
+          onSort: (k) => {
             if (k === "rankIdx") return;
             if (curSort === k) {
               curDesc = !curDesc;
@@ -11913,7 +12067,10 @@ ${activeBidsText}
             }
             curPage = 1;
             renderView();
-          };
+          },
+          rowClass: (r) => (r.isMine ? "me" : (r.isOnMarket ? "tr-user-deal" : "")),
+          onRowClick: (r) => openPlayerModal(ctx, r, { budget, market, squad: mySquad }),
+          rowTitle: (r) => `Click to view player stats & MW history for ${r.name}`
         });
       }
 
@@ -12113,6 +12270,7 @@ ${activeBidsText}
       + `<div id="market-recent-transfers" style="margin-top:26px"></div>`;
 
     renderBidding(el.querySelector("#bidding"), ctx, market, me.b, squad);
+    let marketRivalIntel = null;
 
     const draw = () => {
       el.querySelectorAll("#posf button").forEach((b) => b.classList.toggle("on", S.positions.includes(b.dataset.p)));
@@ -12206,6 +12364,26 @@ ${activeBidsText}
             ? `<span style="font-size:11.5px;color:#fcd34d;font-weight:600;display:inline-flex;align-items:center;gap:3px" title="${t("Listed by manager")} ${esc(v)}"><span style="font-size:10.5px">👤</span> ${esc(v)}</span>`
             : `<span class="muted" style="font-size:11px">Kickbase</span>`
         },
+        ...(isSoulreaper() && marketRivalIntel ? [{
+          key: "rivalThreatScore",
+          label: "🎯 Threat",
+          title: "Rivals with open squad slots & Max Bid Power >= MV who need this position",
+          fmt: (v, r) => {
+            const mv = Number(r.marketValue || r.price || 0);
+            const rivals = (marketRivalIntel.rivals || []).filter((c) => !c.isMe && c.squadCount < marketRivalIntel.maxSquadLimit && c.maxBid >= mv);
+            const needRivals = rivals.filter((c) => (c.needs || []).includes(r.position));
+            r.rivalThreatScore = needRivals.length * 100 + rivals.length;
+            if (needRivals.length > 0) {
+              const tip = `High bid threat (${needRivals.length} rival${needRivals.length === 1 ? "" : "s"} need ${r.position}): ` + needRivals.map((c) => `${c.name} (Max ${money(c.maxBid)})`).join(", ");
+              return `<span class="pill down" style="font-size:10.5px;font-weight:700;white-space:nowrap" title="${esc(tip)}">🔥 ${needRivals.length} need ${esc(r.position)}</span>`;
+            }
+            if (rivals.length > 0) {
+              const tip = `${rivals.length} rival${rivals.length === 1 ? "" : "s"} with open slots can afford: ` + rivals.slice(0, 5).map((c) => `${c.name} (Max ${money(c.maxBid)})`).join(", ");
+              return `<span class="pill" style="font-size:10.5px;white-space:nowrap" title="${esc(tip)}">${rivals.length} can bid</span>`;
+            }
+            return `<span class="pill up" style="font-size:10.5px;white-space:nowrap" title="No rival with free squad slots can currently afford this player">✅ Low</span>`;
+          }
+        }] : []),
         {
           key: "marketValue",
           label: "Market value",
@@ -12382,6 +12560,7 @@ ${activeBidsText}
       (async () => {
         let changed = false;
         for (let i = 0; i < market.length; i += CHUNK_SIZE) {
+          if (ctx.stale()) return;
           const chunk = market.slice(i, i + CHUNK_SIZE);
           await Promise.all(chunk.map(async (p) => {
             if (!p.id) return;
@@ -12457,10 +12636,21 @@ ${activeBidsText}
     }
 
     // Load & render Last Manager Transfers & Winning Bids section
-    renderMarketRecentTransfers(el.querySelector("#market-recent-transfers"), ctx, market, squad, me, el.querySelector("#market-rival-intel-bar"));
+    renderMarketRecentTransfers(
+      el.querySelector("#market-recent-transfers"),
+      ctx,
+      market,
+      squad,
+      me,
+      el.querySelector("#market-rival-intel-bar"),
+      (rivalsList, maxSquadLim) => {
+        marketRivalIntel = { rivals: rivalsList, maxSquadLimit: maxSquadLim };
+        if (!ctx.stale()) draw();
+      }
+    );
   }
 
-  async function renderMarketRecentTransfers(box, ctx, market, squad, me = {}, intelBarEl = null) {
+  async function renderMarketRecentTransfers(box, ctx, market, squad, me = {}, intelBarEl = null, onIntelReady = null) {
     if (!box) return;
     box.innerHTML = ui.section("Last manager transfers & winning bids", "loading league transfer activity…")
       + `<div class="card" style="padding:18px;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px"><div class="spinner"></div> Fetching recent manager transfers, winning bids, and market value comparisons…</div>`;
@@ -12575,6 +12765,9 @@ ${activeBidsText}
             needs: m.needsList || [],
             hasPinnedCash: Boolean(m.hasPinnedCash)
           })).sort((a, b) => b.maxBid - a.maxBid);
+          if (typeof onIntelReady === "function") {
+            onIntelReady(intelCards, maxSquadLimit);
+          }
 
           intelBarEl.innerHTML = `
             <div style="margin:12px 0 18px;padding:12px 15px;border-radius:12px;background:linear-gradient(135deg,rgba(99,102,241,0.12),rgba(16,185,129,0.07));border:1px solid rgba(99,102,241,0.38)">
@@ -12628,7 +12821,7 @@ ${activeBidsText}
 
         // Background prefetch of squad player MV histories (`trp` / `prlo`) so Transfermarkt quick bar updates with exact purchase prices
         (async () => {
-          const sqPids = [...new Set(allSquadPlayers.map((p) => p.id).filter((pid) => pid && !playerHistCache.has(`${pid}_mv_data`)))];
+          const sqPids = [...new Set(allSquadPlayers.map((p) => p.id).filter((pid) => pid && !playerHistCache.has(`${ctx.l}_${pid}_mv_data`)))];
           if (!sqPids.length) return;
           const chunkSize = 10;
           for (let i = 0; i < sqPids.length; i += chunkSize) {
@@ -12909,7 +13102,7 @@ ${activeBidsText}
 
       const enrichTransferRow = (t) => {
         const meta = playerMeta.get(String(t.playerId)) || {};
-        const mvHist = playerHistCache.get(`${t.playerId}_mv_data`);
+        const mvHist = playerHistCache.get(`${ctx.l}_${t.playerId}_mv_data`);
         const currentMv = meta.currentMv || (mvHist ? mvHist.latestMv : null) || null;
         const isFromKickbase = !t.isUserTransfer && (t.counterpart === "Kickbase" || t.seller === "Kickbase" || !t.seller);
         const histMw = findHistoricalMw(mvHist, t.date, t.price, isFromKickbase);
@@ -12918,7 +13111,7 @@ ${activeBidsText}
           mwAtSale = histMw;
         } else if (t.date && Math.abs(Date.now() - new Date(t.date).getTime()) < 24 * 3600 * 1000) {
           mwAtSale = (isFromKickbase && t.price && currentMv && currentMv > t.price) ? t.price : (currentMv || t.marketValueAtSale || null);
-        } else if (playerHistCache.has(`${t.playerId}_mv_data`)) {
+        } else if (playerHistCache.has(`${ctx.l}_${t.playerId}_mv_data`)) {
           mwAtSale = (isFromKickbase && t.price && t.marketValueAtSale && t.marketValueAtSale > t.price) ? t.price : (t.marketValueAtSale || currentMv || null);
         } else {
           mwAtSale = null;
@@ -13532,7 +13725,7 @@ ${activeBidsText}
         if (s && !s.startsWith("custom_") && !prioritizedPids.includes(s)) prioritizedPids.push(s);
       };
       for (const t of mergedTransfers) {
-        if (t.isBuyDeal) addPid(t.playerId);
+        if (t.type === "Buy" || t.isUserTransfer || (t.buyer && t.buyer !== "Kickbase")) addPid(t.playerId);
       }
       for (const t of mergedTransfers) {
         addPid(t.playerId);
@@ -13981,7 +14174,7 @@ ${activeBidsText}
 
   async function openPlayerModal(ctx, playerOrId, opts = {}) {
     if (!playerOrId) return;
-    const pid = String(playerOrId.id || playerOrId.playerId || playerOrId);
+    let pid = String(playerOrId.playerId || playerOrId.id || playerOrId);
     if (!pid || pid === "undefined" || pid === "null") return;
 
     // Resolve base player details from opts or cache
@@ -14165,7 +14358,7 @@ ${activeBidsText}
         // Gather all historical buys of this player across ALL managers in the league
         const myId = Array.isArray(rankData) && rankData.length ? myManagerId(rankData) : null;
         const myMgrRow = Array.isArray(rankData) ? rankData.find((m) => String(m.id) === String(myId)) : null;
-        const myMgrName = myMgrRow?.name || S.user?.name || "You";
+        const myMgrName = myMgrRow?.name || S.session?.userName || S.meName || "You";
         const mgrColors = ["#ff5a1f", "#38bdf8", "#a855f7", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#84cc16", "#f43f5e", "#6366f1"];
         const mgrColorMap = new Map();
         const mgrIdToName = new Map();
@@ -14205,7 +14398,8 @@ ${activeBidsText}
           const sellerName = resolvePartyName(rec.seller, "Kickbase") || "Kickbase";
           const d = rec.date instanceof Date && !isNaN(rec.date) ? rec.date : (rec.date ? new Date(rec.date) : null);
           const validDate = d && !isNaN(d.getTime()) ? d : null;
-          const isMe = Boolean(rec.isMe) || (myMgrName && buyerName.toLowerCase() === myMgrName.toLowerCase()) || (S.user?.name && buyerName.toLowerCase() === S.user.name.toLowerCase());
+          const sessionName = S.session?.userName || S.meName || "";
+          const isMe = Boolean(rec.isMe) || (myMgrName && buyerName.toLowerCase() === myMgrName.toLowerCase()) || (sessionName && buyerName.toLowerCase() === sessionName.toLowerCase());
           rawBuys.push({
             buyer: buyerName,
             buyerId: rec.buyerId || null,
@@ -15653,7 +15847,7 @@ ${activeBidsText}
     const base = Math.ceil(Math.max(p.marketValue || 0, p.price || 0)) || 1;
     const initialPrice = isUpdate && currentBid > 0 ? currentBid : base;
     const exp = formatTransferExpiry(p);
-    const cachedHist = p.id ? playerHistCache.get(`${p.id}_mv_data`) : null;
+    const cachedHist = p.id ? playerHistCache.get(`${ctx.l}_${p.id}_mv_data`) : null;
     const hist24h = (cachedHist && Array.isArray(cachedHist.list) && cachedHist.list.length >= 2)
       ? (cachedHist.list[cachedHist.list.length - 1].marketValue - cachedHist.list[cachedHist.list.length - 2].marketValue)
       : 0;
@@ -15704,12 +15898,11 @@ ${activeBidsText}
           : `Yes, bid ${ui.moneyFull(v)} for ${p.name}`;
         const after = budget - v;
         const diffFromCurrent = isUpdate && currentBid > 0 ? (v - currentBid) : 0;
-        const expMs = KB.ai.getExpiryMs ? KB.ai.getExpiryMs(p) : null;
-        const crosses22 = expMs !== null && KB.ai.getNextMvUpdateMs && expMs > KB.ai.getNextMvUpdateMs();
-        const postUpdateMv = base + (crosses22 && mwInc1x > 0 ? mwInc1x : 0);
+        const updatesCrossed = KB.ai.getMvUpdatesCrossed ? KB.ai.getMvUpdatesCrossed(p) : 0;
+        const postUpdateMv = base + (updatesCrossed > 0 && mwInc1x > 0 ? updatesCrossed * mwInc1x : 0);
         body.querySelector("#bid-info").innerHTML =
           (v < base ? ui.alert("error", `${ui.icon("error")}<span><b>Below current Market Value!</b> Kickbase will reject a bid below ${money(base)}.</span>`) : "")
-          + (v >= base && crosses22 && mwInc1x > 0 && v < postUpdateMv ? ui.alert("warn", `${ui.icon("warning")}<span><b>22:00 CET Marktwert Update Risk:</b> This auction ends after the next nightly MV update (+${money(mwInc1x)}/d). If MV rises to ~${money(postUpdateMv)}, a bid of ${money(v)} will fall below MW and be rejected!</span>`) : "")
+          + (v >= base && updatesCrossed > 0 && mwInc1x > 0 && v < postUpdateMv ? ui.alert("warn", `${ui.icon("warning")}<span><b>22:00 CET Marktwert Update Risk (${updatesCrossed}× update${updatesCrossed > 1 ? "s" : ""}):</b> This auction crosses ${updatesCrossed} nightly MV update${updatesCrossed > 1 ? "s" : ""} (+${money(mwInc1x)}/d). If MV rises to ~${money(postUpdateMv)}, a bid of ${money(v)} will fall below MW and be rejected!</span>`) : "")
           + (isUpdate && currentBid > 0 ? `<p style="margin:6px 0 2px;font-size:12.5px">Current bid <b>${money(currentBid)}</b> → New bid <b>${money(v)}</b> <span style="color:${diffFromCurrent > 0 ? "#fbbf24" : (diffFromCurrent < 0 ? "#34d399" : "var(--muted)")}">(${diffFromCurrent === 0 ? "unchanged" : signedMoney(diffFromCurrent)})</span></p>` : "")
           + `<p style="margin:4px 0 8px">Budget now <b>${money(budget)}</b> → if the bid wins <b class="${after < 0 ? "down" : ""}">${money(after)}</b></p>`
           + (after < 0 ? ui.alert("error", "This bid would push your budget below zero. Kickbase may block your lineup until you are back in the plus.") : "");
@@ -15949,8 +16142,8 @@ ${activeBidsText}
               const tText = el.textContent.trim();
               if (!tText) return "";
               return el.tagName === "H3"
-                ? `<h4 style="margin:14px 0 6px;color:#f8fafc;font-size:15px">${tText}</h4>`
-                : `<p style="margin:0 0 10px;line-height:1.65">${tText}</p>`;
+                ? `<h4 style="margin:14px 0 6px;color:#f8fafc;font-size:15px">${esc(tText)}</h4>`
+                : `<p style="margin:0 0 10px;line-height:1.65">${esc(tText)}</p>`;
             })
             .filter(Boolean);
           bodyHtml = paragraphs.join("");
@@ -16172,6 +16365,7 @@ ${activeBidsText}
     const trackedPlayers = Array.from(playerMap.values()).filter((p) => p && p.id);
     const REPORT_CHUNK = 10;
     for (let i = 0; i < trackedPlayers.length; i += REPORT_CHUNK) {
+      if (ctx.stale()) return;
       const slice = trackedPlayers.slice(i, i + REPORT_CHUNK);
       await Promise.all(slice.map(async (p) => {
         let det = null;
@@ -16480,10 +16674,22 @@ ${activeBidsText}
       }
       let sanitizedBody = "";
       if (art.htmlContent) {
-        const bodyMatch = art.htmlContent.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-        sanitizedBody = (bodyMatch ? bodyMatch[1] : art.htmlContent)
-          .replace(/<body[^>]*>/gi, "")
-          .replace(/<\/body>/gi, "");
+        try {
+          const parsedDoc = new DOMParser().parseFromString(art.htmlContent, "text/html");
+          parsedDoc.querySelectorAll("script, iframe, style, object, embed, form, meta, link").forEach((n) => n.remove());
+          parsedDoc.querySelectorAll("*").forEach((node) => {
+            for (const attr of Array.from(node.attributes)) {
+              const name = attr.name.toLowerCase();
+              const val = String(attr.value || "").trim().toLowerCase();
+              if (name.startsWith("on") || ((name === "href" || name === "src" || name === "action") && val.startsWith("javascript:"))) {
+                node.removeAttribute(attr.name);
+              }
+            }
+          });
+          sanitizedBody = parsedDoc.body ? parsedDoc.body.innerHTML : "";
+        } catch (e) {
+          sanitizedBody = `<p style="line-height:1.6;font-size:14px">${esc(art.description || art.title || "")}</p>`;
+        }
       } else if (art.description) {
         sanitizedBody = `<p style="line-height:1.6;font-size:14px">${esc(art.description)}</p>`;
       }
@@ -17292,8 +17498,17 @@ ${activeBidsText}
       const sInput = el.querySelector("#news-search-input");
       if (sInput) {
         sInput.addEventListener("input", (e) => {
+          const selStart = e.target.selectionStart;
+          const selEnd = e.target.selectionEnd;
           searchQuery = e.target.value;
           renderFeedView();
+          const newInp = el.querySelector("#news-search-input");
+          if (newInp) {
+            newInp.focus();
+            if (selStart !== null && selEnd !== null) {
+              try { newInp.setSelectionRange(selStart, selEnd); } catch (err) {}
+            }
+          }
         });
       }
 
@@ -18404,9 +18619,9 @@ ${activeBidsText}
                           <div style="font-size:11px;color:var(--muted)">${t("Matchday rank")} #${m.matchdayRank || (mIdx + 1)}</div>
                         </div>
                         ${isMe ? `
-                          <a href="#live-pitch-section" class="btn sm primary" style="font-size:12px;white-space:nowrap;padding:4px 10px;height:28px;text-decoration:none;display:inline-flex;align-items:center;gap:4px">
+                          <button type="button" class="btn sm primary" onclick="document.getElementById('live-pitch-section')?.scrollIntoView({behavior:'smooth'})" style="font-size:12px;white-space:nowrap;padding:4px 10px;height:28px;display:inline-flex;align-items:center;gap:4px">
                             ${ui.icon("sports_soccer")} ${t("Pitch Below ↓")}
-                          </a>
+                          </button>
                         ` : `
                           <button class="btn sm ghost" data-inspect-manager="${m.id}" data-manager-name="${esc(m.name)}" style="font-size:12px;white-space:nowrap;padding:4px 10px;height:28px">
                             ${ui.icon("visibility")} ${t("Inspect Lineup ▾")}
@@ -19193,9 +19408,11 @@ ${activeBidsText}
           leagueId: ctx.l
         });
       } catch (err) {
+        if (ctx.stale()) return;
         ui.toast(err.message, "error");
         aiData = KB.ai.analyzeFallback({ budget, squad, startingXI, bench, market, formation: currentFormation });
       }
+      if (ctx.stale()) return;
       try {
         renderAdvisorContent();
       } catch (renderErr) {
@@ -19247,11 +19464,10 @@ ${activeBidsText}
 
       if (!aiData) return;
 
-      const meta = aiData.automationMeta || {};
-      const teamValue = meta.teamValue ?? squad.reduce((s, p) => s + (p.marketValue || 0), 0);
-      const maxCredit = meta.maxCredit ?? Math.floor(teamValue * 0.33);
-      const maxBidPower = meta.maxBidPower ?? Math.max(0, Math.floor(budget + maxCredit));
-      const dailySquadGain = meta.totalDailySquadGain ?? squad.reduce((s, p) => s + (p.change24h || 0), 0);
+      const teamValue = squad.reduce((s, p) => s + (p.marketValue || 0), 0);
+      const maxCredit = Math.floor(teamValue * 0.33);
+      const maxBidPower = Math.max(0, Math.floor(budget + maxCredit));
+      const dailySquadGain = squad.reduce((s, p) => s + (p.change24h || 0), 0);
       const recStarterSet = new Set(aiData.startingXI || startingIds);
       const unlistedBench = squad.filter((p) => !recStarterSet.has(p.id) && !p.isListed);
       const kbBuys = (aiData.buyRecommendations || []).filter((b) => b.isKickbase !== false && b.affordable !== false && !b.myOfferPrice);
@@ -19350,8 +19566,8 @@ ${activeBidsText}
                   ? t("Hold rising cash cows during the week; use Instant Sell (100% MV) before Friday 20:30 CET kickoff to reach ≥ 0 €.")
                   : t("Budget is ≥ 0 €. Hold rising players for daily 22:00 CET market value gains.")}
               </div>
-              <button class="btn sm ${budget < 0 && (aiData.sellRecommendations || []).length ? "primary" : ""}" id="adv-auto-instant-sell" style="width:100%" ${(aiData.sellRecommendations || []).length === 0 ? "disabled" : ""}>
-                ${ui.icon("sell")} ${(aiData.sellRecommendations || []).length ? `${t("Review")} ${(aiData.sellRecommendations || []).length} ${t("Sell / Deficit Target(s)")}` : t("No Sells Needed ✓")}
+              <button class="btn sm ${budget < 0 ? "primary" : ""}" id="adv-auto-instant-sell" style="width:100%" ${budget >= 0 && (aiData.sellRecommendations || []).length === 0 ? "disabled" : ""}>
+                ${ui.icon("sell")} ${budget < 0 ? t("Preview Friday Deficit Clearance") : ((aiData.sellRecommendations || []).length ? `${t("Preview")} ${(aiData.sellRecommendations || []).length} ${t("Sell Target(s)")}` : t("No Sells Needed ✓"))}
               </button>
             </div>
 
@@ -19592,6 +19808,7 @@ ${activeBidsText}
             <div class="chat-bubble ai">
               ${(KB.i18n && KB.i18n.getLang() === "de") ? "Hallo Manager! Ich bin dein Kickbase KI-Trainer. Frage mich alles zu anstehenden Spielen, Rotationen, Computer-Angeboten oder Budgetplanung!" : "Hi manager! I am your Kickbase AI coach. Ask me anything about upcoming matchups, player rotations, whether to accept specific computer offers, or how to allocate your budget!"}
             </div>
+            ${chatHistory.map((m) => `<div class="chat-bubble ${m.role === "user" ? "user" : "ai"}">${esc(m.text)}</div>`).join("")}
           </div>
           <div class="chat-input-row">
             <input class="input" id="adv-chat-input" placeholder="${(KB.i18n && KB.i18n.getLang() === "de") ? "z.B. Soll ich Stage halten? Wen im Mittelfeld aufstellen?" : "e.g. Should I hold Stage? Who should I start in midfield?"}" />
@@ -19626,7 +19843,8 @@ ${activeBidsText}
         }
         const targets = kbBuys.slice(0, maxAutoBidsCount);
         let bidCount = 0;
-        let remainingPower = maxBidPower;
+        const openBidsSum = market.reduce((s, p) => s + Number(p.myOfferPrice || 0), 0);
+        let remainingPower = Math.max(0, maxBidPower - openBidsSum);
         for (const b of targets) {
           const mp = market.find((x) => x.id === b.playerId);
           if (!mp || mp.myOfferPrice) continue;
@@ -19707,12 +19925,112 @@ ${activeBidsText}
       });
 
       contentEl.querySelector("#adv-auto-instant-sell")?.addEventListener("click", () => {
-        const sellBox = contentEl.querySelector(".rec-box.sell");
-        if (sellBox) {
-          sellBox.scrollIntoView({ behavior: "smooth", block: "center" });
-          sellBox.style.boxShadow = "0 0 0 2px rgba(239,68,68,0.65)";
-          setTimeout(() => { sellBox.style.boxShadow = ""; }, 1800);
+        // 1-Click Friday Deficit Clearance Preview Modal
+        const recSet = new Set(aiData.startingXI || startingIds);
+        const candidates = [...squad].sort((a, b) => {
+          const aStart = recSet.has(a.id) ? 1 : 0;
+          const bStart = recSet.has(b.id) ? 1 : 0;
+          if (aStart !== bStart) return aStart - bStart; // Bench players first
+          return (a.change24h || 0) - (b.change24h || 0); // Declining / flattest first, keeping top rising cash cows last
+        });
+
+        const preselected = new Set();
+        let projected = budget;
+        if (budget < 0) {
+          for (const p of candidates) {
+            if (projected >= 0) break;
+            preselected.add(p.id);
+            projected += Number(p.marketValue || 0);
+          }
+        } else {
+          (aiData.sellRecommendations || []).forEach((s) => preselected.add(String(s.playerId)));
         }
+
+        ui.dialog("⚖️ Friday Deficit Clearance Preview", (body, close) => {
+          const renderModal = () => {
+            const chosen = candidates.filter((p) => preselected.has(p.id));
+            const totalSale = chosen.reduce((s, p) => s + Number(p.marketValue || 0), 0);
+            const afterBudget = budget + totalSale;
+            const remainingSquad = squad.length - chosen.length;
+            body.innerHTML = `
+              <p class="muted" style="font-size:12.5px;margin-top:0">
+                Select bench or declining players to <b>Instant Sell to Kickbase (100% MV)</b> before Friday 20:30 CET kickoff. Starting XI players and top rising cash cows are kept at the bottom.
+              </p>
+              <div class="mini-kpis" style="margin-bottom:12px">
+                <div><small>Current Budget</small><b class="${budget < 0 ? "down" : "up"}">${money(budget)}</b></div>
+                <div><small>Selected Sales (${chosen.length})</small><b class="up">+${money(totalSale)}</b></div>
+                <div><small>Projected Friday Budget</small><b class="${afterBudget < 0 ? "down" : "up"}">${money(afterBudget)} ${afterBudget >= 0 ? "✅" : "⚠️"}</b></div>
+                <div><small>Remaining Squad</small><b class="${remainingSquad < 11 ? "down" : ""}">${remainingSquad} players</b></div>
+              </div>
+              <div style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:6px 8px;margin-bottom:12px">
+                ${candidates.map((p) => {
+                  const isStarter = recSet.has(p.id);
+                  const checked = preselected.has(p.id);
+                  return `
+                  <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 8px;border-bottom:1px solid rgba(255,255,255,0.06);cursor:pointer;${checked ? "background:rgba(239,68,68,0.10);border-radius:6px" : ""}">
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <input type="checkbox" data-def-pid="${esc(p.id)}" ${checked ? "checked" : ""} />
+                      ${ui.pawn(p, 26)}
+                      <div>
+                        <b>${esc(p.name)}</b> ${ui.pos(p.position)}
+                        <span class="pill ${isStarter ? "warn" : ""}" style="font-size:10px;margin-left:4px">${isStarter ? "Starter" : "Bench"}</span>
+                      </div>
+                    </div>
+                    <div style="text-align:right">
+                      <div class="num" style="font-weight:700">${money(p.marketValue)}</div>
+                      <div class="${tone(p.change24h)} num" style="font-size:10.5px">${signedMoney(p.change24h || 0)}/d</div>
+                    </div>
+                  </label>`;
+                }).join("")}
+              </div>
+              <div id="def-err"></div>
+              <div class="row">
+                <button class="btn" id="def-cancel" type="button">Cancel</button>
+                <button class="btn primary" id="def-exec" type="button" style="flex:1;background:#ef4444;border-color:#ef4444" ${chosen.length === 0 ? "disabled" : ""}>
+                  ⚡ Instant Sell ${chosen.length} Player${chosen.length === 1 ? "" : "s"} (+${money(totalSale)})
+                </button>
+              </div>
+            `;
+            body.querySelectorAll("[data-def-pid]").forEach((chk) => {
+              chk.addEventListener("change", () => {
+                if (chk.checked) preselected.add(chk.dataset.defPid);
+                else preselected.delete(chk.dataset.defPid);
+                renderModal();
+              });
+            });
+            body.querySelector("#def-cancel")?.addEventListener("click", close);
+            body.querySelector("#def-exec")?.addEventListener("click", async (e) => {
+              if (!chosen.length) return;
+              if (!window.confirm(`Instant Sell ${chosen.length} player(s) to Kickbase for +${money(totalSale)}? This cannot be undone.`)) return;
+              e.target.disabled = true;
+              e.target.innerHTML = `<div class="spinner"></div> Selling…`;
+              let soldN = 0;
+              for (const p of chosen) {
+                try {
+                  await S.api.sellToKickbase(ctx.l, p.id, p.marketValue);
+                  budget += Number(p.marketValue || 0);
+                  const idx = squad.findIndex((x) => x.id === p.id);
+                  if (idx >= 0) squad.splice(idx, 1);
+                  startingIds = startingIds.filter((id) => id !== p.id);
+                  startingXI = startingXI.filter((x) => x.id !== p.id);
+                  bench = bench.filter((x) => x.id !== p.id);
+                  if (Array.isArray(aiData.startingXI)) aiData.startingXI = aiData.startingXI.filter((id) => id !== p.id);
+                  if (Array.isArray(aiData.sellRecommendations)) aiData.sellRecommendations = aiData.sellRecommendations.filter((r) => String(r.playerId) !== p.id);
+                  if (Array.isArray(aiData.holdRecommendations)) aiData.holdRecommendations = aiData.holdRecommendations.filter((r) => String(r.playerId) !== p.id);
+                  soldN++;
+                } catch (err) {
+                  body.querySelector("#def-err").innerHTML = ui.alert("error", `Failed selling ${esc(p.name)}: ${esc(err.message || String(err))}`);
+                }
+              }
+              if (soldN > 0) {
+                ui.toast(`Instant sold ${soldN} player(s) to Kickbase!`, "ok");
+                renderAdvisorContent();
+              }
+              close();
+            });
+          };
+          renderModal();
+        }, { wide: true });
       });
 
       contentEl.querySelector("#adv-auto-bid-all")?.addEventListener("click", async (e) => {
@@ -19762,6 +20080,9 @@ ${activeBidsText}
         try {
           const ok = await executeApplyLineup(true);
           if (ok) {
+            startingXI = startingIds.map((id) => squad.find((p) => p.id === id)).filter(Boolean);
+            bench = squad.filter((p) => !startingIds.includes(p.id));
+            aiData.lineupChanges = [];
             appendLog(`✅ <b>Optimal Starting XI:</b> Saved ${esc(aiData.recommendedFormation || currentFormation)} (${aiData.startingXI.length} players) to Kickbase.`);
           }
         } catch (err) {
@@ -19785,8 +20106,13 @@ ${activeBidsText}
 
         appendLog(`🎉 <b>Auto-Pilot Complete!</b>`);
         ui.toast("Daily Auto-Pilot finished!", "ok");
-        btn.disabled = false;
-        btn.innerHTML = `${ui.icon("bolt")} ${t("Run Daily Auto-Pilot")}`;
+        const savedLogHtml = logEl ? logEl.innerHTML : "";
+        renderAdvisorContent();
+        const newLogEl = el.querySelector("#adv-autopilot-log");
+        if (newLogEl && savedLogHtml) {
+          newLogEl.style.display = "block";
+          newLogEl.innerHTML = savedLogHtml;
+        }
       });
 
       // 1-Click Raise Under-MV / At-Risk Bid buttons (updates in-place without reloading page or AI)
@@ -19872,6 +20198,12 @@ ${activeBidsText}
               budget += Number(p.marketValue || 0);
               const idx = squad.findIndex((x) => x.id === pid);
               if (idx >= 0) squad.splice(idx, 1);
+              startingIds = startingIds.filter((id) => String(id) !== String(pid));
+              startingXI = startingXI.filter((x) => String(x.id) !== String(pid));
+              bench = bench.filter((x) => String(x.id) !== String(pid));
+              if (Array.isArray(aiData.startingXI)) {
+                aiData.startingXI = aiData.startingXI.filter((id) => String(id) !== String(pid));
+              }
               if (Array.isArray(aiData.sellRecommendations)) {
                 aiData.sellRecommendations = aiData.sellRecommendations.filter((r) => r.playerId !== pid);
               }
@@ -19928,6 +20260,12 @@ ${activeBidsText}
                 budget += Number(p.marketValue || 0);
                 const idx = squad.findIndex((x) => x.id === pid);
                 if (idx >= 0) squad.splice(idx, 1);
+                startingIds = startingIds.filter((id) => String(id) !== String(pid));
+                startingXI = startingXI.filter((x) => String(x.id) !== String(pid));
+                bench = bench.filter((x) => String(x.id) !== String(pid));
+                if (Array.isArray(aiData.startingXI)) {
+                  aiData.startingXI = aiData.startingXI.filter((id) => String(id) !== String(pid));
+                }
                 if (Array.isArray(aiData.sellRecommendations)) {
                   aiData.sellRecommendations = aiData.sellRecommendations.filter((r) => r.playerId !== pid);
                 }
@@ -20248,7 +20586,7 @@ ${activeBidsText}
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
           testResult.innerHTML = ui.alert("ok", t("Connection successful! Gemini is ready."));
         } catch (err) {
-          testResult.innerHTML = ui.alert("error", t("Connection failed:") + " " + err.message);
+          testResult.innerHTML = ui.alert("error", t("Connection failed:") + " " + esc(err.message));
         } finally {
           e.target.disabled = false;
         }
@@ -20261,16 +20599,36 @@ ${activeBidsText}
         KB.ai.setModel(modelSel.value);
         ui.toast("AI Provider & Model settings saved!", "ok");
         close();
-        if (onSaved) onSaved();
-        renderShell();
+        if (onSaved) {
+          const stEl = document.getElementById("side-ai-status");
+          if (stEl) stEl.textContent = KB.ai.getApiKey() ? t("API Key connected") : t("Built-in Rule Engine");
+          onSaved();
+        } else {
+          renderShell();
+        }
       });
     });
   }
 
   // --------------------------------------------------------------- start ---
-  window.addEventListener("resize", (() => { let t; return () => { clearTimeout(t); t = setTimeout(() => S.session && renderPage(), 250); }; })());
+  window.addEventListener("resize", (() => {
+    let t, lastW = window.innerWidth;
+    return () => {
+      if (window.innerWidth === lastW) return;
+      lastW = window.innerWidth;
+      clearTimeout(t);
+      t = setTimeout(() => S.session && renderPage(), 250);
+    };
+  })());
+  window.addEventListener("hashchange", () => {
+    if (!S.session) return;
+    const h = location.hash.slice(1);
+    if (PAGES.some(([k]) => k === h) && h !== S.page) {
+      goto(h);
+    }
+  });
   const session = loadSession();
-  if (session) { S.session = session; S.api = new KB.KickbaseAPI(session.token); boot(); } else renderLogin();
+  if (session) { S.session = session; S.api = new KB.KickbaseAPI(session.token, { userId: session.userId }); boot(); } else renderLogin();
 })(globalThis.KB);
 </script>
 
