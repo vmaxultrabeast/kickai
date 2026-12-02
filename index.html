@@ -8751,11 +8751,12 @@ ${activeBidsText}
         if (ctx.stale()) return;
 
         const now = new Date();
-        const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        // Use UTC midnight to align cleanly with Kickbase's UTC market-value history timestamps (x.dt * 86400000)
+        const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
         const msPerDay = 86400000;
-        const startDay = todayMidnight - (currentTvDays * msPerDay);
+        const startDay = todayUtc - (currentTvDays * msPerDay);
         const dayTimestamps = [];
-        for (let t = startDay; t <= todayMidnight; t += msPerDay) {
+        for (let t = startDay; t <= todayUtc; t += msPerDay) {
           dayTimestamps.push(t);
         }
 
@@ -8766,11 +8767,51 @@ ${activeBidsText}
         }
       }
 
+      function getDedupedManagerTransfers(mgrName, mgrId) {
+        // Filter ONLY by this manager's own transfer log (t.manager / t.managerId) so manager-to-manager trades are never double-counted
+        const raw = d.transfers.filter((t) =>
+          (mgrId && t.managerId && String(t.managerId) === String(mgrId)) ||
+          (mgrName && t.manager === mgrName)
+        );
+        const seen = new Set();
+        const deduped = [];
+        for (const t of raw) {
+          const tsMin = t.date ? Math.round(+t.date / 60000) : 0;
+          const sig = `${String(t.playerId || "")}|${t.type}|${Math.round(t.price || 0)}|${tsMin}`;
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          deduped.push(t);
+        }
+        return deduped;
+      }
+
+      function bucketTransfersByDay(transfers, dayTimestamps) {
+        const map = new Map();
+        const minTs = dayTimestamps[0];
+        const maxIdx = dayTimestamps.length - 1;
+        for (const t of transfers) {
+          if (!t.date) continue;
+          const tTime = +t.date;
+          // Ignore transfers older than the selected timeframe window (never clamp old transfers onto day 0)
+          if (tTime < minTs) continue;
+          const dayIdx = Math.min(maxIdx, Math.floor((tTime - minTs) / 86400000));
+          if (dayIdx < 0) continue;
+          if (!map.has(dayIdx)) map.set(dayIdx, []);
+          map.get(dayIdx).push(t);
+        }
+        // Sort each day newest-first so walking backwards undoes intra-day buy/sell sequences in exact reverse chronological order
+        for (const list of map.values()) {
+          list.sort((a, b) => (+b.date || 0) - (+a.date || 0));
+        }
+        return map;
+      }
+
       function renderPortfolioView(container, dayTimestamps) {
         const mySquad = d.squads.filter((p) => p.manager === meName || p.managerId === meId);
-        const myTransfers = d.transfers.filter((t) => t.manager === meName || t.buyer === meName || t.seller === meName);
+        const myTransfers = getDedupedManagerTransfers(meName, meId);
         const myRankObj = d.rank.find((r) => r.id === meId || r.name === meName) || {};
-        const officialCurrentTv = myRankObj.teamValue || mySquad.reduce((a, b) => a + (b.marketValue || 0), 0);
+        const liveSquadTv = mySquad.reduce((a, b) => a + (b.marketValue || 0), 0);
+        const officialCurrentTv = liveSquadTv || myRankObj.teamValue || 0;
 
         const myPerf = d.perf.filter((r) => r.manager === meName || r.managerId === meId);
         const myPlayedMds = myPerf.filter((r) => (r.points && r.points > 0) || r.winner || r.current || r.matchday === 1);
@@ -8784,17 +8825,10 @@ ${activeBidsText}
           ? dayTimestamps[0]
           : (transferDates.length ? Math.min(...transferDates) : dayTimestamps[0]);
 
-        let currentOwned = new Set(mySquad.map((p) => p.id));
+        let currentOwned = new Set(mySquad.map((p) => String(p.id)));
         let runningBudget = myBudget;
 
-        const transfersByDayIdx = new Map();
-        myTransfers.forEach((t) => {
-          if (!t.date) return;
-          const tTime = +t.date;
-          const dayIdx = Math.max(0, Math.min(dayTimestamps.length - 1, Math.floor((tTime - dayTimestamps[0]) / 86400000)));
-          if (!transfersByDayIdx.has(dayIdx)) transfersByDayIdx.set(dayIdx, []);
-          transfersByDayIdx.get(dayIdx).push(t);
-        });
+        const transfersByDayIdx = bucketTransfersByDay(myTransfers, dayTimestamps);
 
         const pointsTotal = [];
         const pointsTv = [];
@@ -8810,17 +8844,17 @@ ${activeBidsText}
           }
 
           let dayTv = 0;
-          for (const pid of currentOwned) {
-            const hist = playerHistCache.get(`${pid}_mv_data`);
-            const sqP = mySquad.find((p) => p.id === pid);
-            const transP = myTransfers.find((t) => t.playerId === pid);
-            const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
-            dayTv += getPlayerMvAt(hist, tTime, fallbackMv);
-          }
-
           if (i === dayTimestamps.length - 1) {
             dayTv = officialCurrentTv;
             runningBudget = myBudget;
+          } else {
+            for (const pid of currentOwned) {
+              const hist = playerHistCache.get(`${pid}_mv_data`);
+              const sqP = mySquad.find((p) => String(p.id) === pid);
+              const transP = myTransfers.find((t) => String(t.playerId) === pid);
+              const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
+              dayTv += getPlayerMvAt(hist, tTime, fallbackMv);
+            }
           }
 
           if (dayTv > 0) {
@@ -8840,14 +8874,15 @@ ${activeBidsText}
 
           const dayTrans = transfersByDayIdx.get(i) || [];
           for (const t of dayTrans) {
-            const isBuy = t.buyer === meName || (t.type === "Buy" && t.manager === meName);
-            const isSell = t.seller === meName || (t.type === "Sell" && t.manager === meName);
-            const price = t.price || 0;
+            const pid = String(t.playerId || "");
+            const isBuy = t.type === "Buy";
+            const isSell = t.type === "Sell";
+            const price = Number(t.price || 0);
             if (isBuy) {
-              currentOwned.delete(t.playerId);
+              if (pid) currentOwned.delete(pid);
               runningBudget += price;
             } else if (isSell) {
-              currentOwned.add(t.playerId);
+              if (pid) currentOwned.add(pid);
               runningBudget -= price;
             }
           }
@@ -8930,9 +8965,10 @@ ${activeBidsText}
 
         sum.forEach((m) => {
           const mSquad = d.squads.filter((p) => p.manager === m.manager || p.managerId === m.managerId);
-          const mTransfers = d.transfers.filter((t) => t.manager === m.manager || t.buyer === m.manager || t.seller === m.manager);
+          const mTransfers = getDedupedManagerTransfers(m.manager, m.managerId);
           const mRankObj = d.rank.find((r) => r.id === m.managerId || r.name === m.manager) || {};
-          const officialTv = mRankObj.teamValue || m.teamValue || mSquad.reduce((a, b) => a + (b.marketValue || 0), 0);
+          const liveSquadTv = mSquad.reduce((a, b) => a + (b.marketValue || 0), 0);
+          const officialTv = liveSquadTv || mRankObj.teamValue || m.teamValue || 0;
 
           const mPerf = d.perf.filter((r) => r.manager === m.manager || r.managerId === m.managerId);
           const mPlayedMds = mPerf.filter((r) => (r.points && r.points > 0) || r.winner || r.current || r.matchday === 1);
@@ -8946,15 +8982,8 @@ ${activeBidsText}
             ? dayTimestamps[0]
             : (transferDates.length ? Math.min(...transferDates) : dayTimestamps[0]);
 
-          let currentOwned = new Set(mSquad.map((p) => p.id));
-          const transfersByDayIdx = new Map();
-          mTransfers.forEach((t) => {
-            if (!t.date) return;
-            const tTime = +t.date;
-            const dayIdx = Math.max(0, Math.min(dayTimestamps.length - 1, Math.floor((tTime - dayTimestamps[0]) / 86400000)));
-            if (!transfersByDayIdx.has(dayIdx)) transfersByDayIdx.set(dayIdx, []);
-            transfersByDayIdx.get(dayIdx).push(t);
-          });
+          let currentOwned = new Set(mSquad.map((p) => String(p.id)));
+          const transfersByDayIdx = bucketTransfersByDay(mTransfers, dayTimestamps);
 
           let lastValidTv = officialTv;
           const pts = [];
@@ -8967,16 +8996,16 @@ ${activeBidsText}
             }
 
             let dayTv = 0;
-            for (const pid of currentOwned) {
-              const hist = playerHistCache.get(`${pid}_mv_data`);
-              const sqP = mSquad.find((p) => p.id === pid);
-              const transP = mTransfers.find((t) => t.playerId === pid);
-              const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
-              dayTv += getPlayerMvAt(hist, tTime, fallbackMv);
-            }
-
             if (i === dayTimestamps.length - 1) {
               dayTv = officialTv;
+            } else {
+              for (const pid of currentOwned) {
+                const hist = playerHistCache.get(`${pid}_mv_data`);
+                const sqP = mSquad.find((p) => String(p.id) === pid);
+                const transP = mTransfers.find((t) => String(t.playerId) === pid);
+                const fallbackMv = sqP?.marketValue || transP?.marketValueAtSale || transP?.price || 0;
+                dayTv += getPlayerMvAt(hist, tTime, fallbackMv);
+              }
             }
 
             if (dayTv > 0) {
@@ -8991,10 +9020,9 @@ ${activeBidsText}
 
             const dayTrans = transfersByDayIdx.get(i) || [];
             for (const t of dayTrans) {
-              const isBuy = t.buyer === m.manager || (t.type === "Buy" && t.manager === m.manager);
-              const isSell = t.seller === m.manager || (t.type === "Sell" && t.manager === m.manager);
-              if (isBuy) currentOwned.delete(t.playerId);
-              else if (isSell) currentOwned.add(t.playerId);
+              const pid = String(t.playerId || "");
+              if (t.type === "Buy" && pid) currentOwned.delete(pid);
+              else if (t.type === "Sell" && pid) currentOwned.add(pid);
             }
           }
 
