@@ -4726,6 +4726,113 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
     };
   }
 
+  // Returns the UTC timestamp (ms) of the next Kickbase 22:00 Europe/Berlin Marktwert update
+  function getNextMvUpdateMs(nowMs = Date.now()) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/Berlin",
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit",
+        hour12: false
+      }).formatToParts(new Date(nowMs)).reduce((a, p) => (a[p.type] = Number(p.value), a), {});
+      const berlinAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+      const offsetMs = berlinAsUtc - nowMs;
+      let targetUtc = Date.UTC(parts.year, parts.month - 1, parts.day, 22, 0, 0) - offsetMs;
+      if (targetUtc <= nowMs) targetUtc += 24 * 3600 * 1000;
+      return targetUtc;
+    } catch (_) {
+      const d = new Date(nowMs);
+      let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 21, 0, 0);
+      if (t <= nowMs) t += 24 * 3600 * 1000;
+      return t;
+    }
+  }
+
+  function getExpiryMs(p, nowMs = Date.now()) {
+    if (!p) return null;
+    if (p.expiresAt) {
+      const ts = new Date(p.expiresAt).getTime();
+      if (!isNaN(ts)) return ts;
+    }
+    if (p.expiresInS !== undefined && p.expiresInS !== null) {
+      return nowMs + Number(p.expiresInS) * 1000;
+    }
+    if (p.expiresInH !== undefined && p.expiresInH !== null) {
+      return nowMs + Number(p.expiresInH) * 3600 * 1000;
+    }
+    return null;
+  }
+
+  // Evaluate whether an active bid on market player `p` is already below Marktwert or at risk after the 22:00 CET update
+  function checkBidRisk(p, nowMs = Date.now()) {
+    if (!p) return null;
+    const bid = Number(p.myOfferPrice || 0);
+    const mv = Number(p.marketValue || 0);
+    const change24h = Number(p.change24h || 0);
+    if (!(bid > 0) || !(mv > 0)) return null;
+
+    const expiryMs = getExpiryMs(p, nowMs);
+    const nextUpdateMs = getNextMvUpdateMs(nowMs);
+    const crossesUpdate = expiryMs !== null && expiryMs > nextUpdateMs;
+    const projectedGain = (crossesUpdate && change24h > 0) ? Math.round(change24h) : 0;
+    const projectedMv = mv + projectedGain;
+
+    if (bid < mv) {
+      const shortfall = Math.ceil(mv - bid);
+      const suggestedBid = Math.ceil(projectedMv);
+      return {
+        severity: "critical",
+        type: "below_mv",
+        playerId: p.id,
+        playerName: p.name,
+        position: p.position,
+        currentBid: bid,
+        marketValue: mv,
+        change24h,
+        crossesUpdate,
+        projectedMv,
+        shortfall,
+        suggestedBid,
+        myOfferId: p.myOfferId || null
+      };
+    }
+
+    if (crossesUpdate && change24h > 0 && bid < projectedMv) {
+      const projectedShortfall = Math.ceil(projectedMv - bid);
+      const suggestedBid = Math.ceil(projectedMv);
+      return {
+        severity: "warning",
+        type: "mv_update_risk",
+        playerId: p.id,
+        playerName: p.name,
+        position: p.position,
+        currentBid: bid,
+        marketValue: mv,
+        change24h,
+        crossesUpdate,
+        projectedMv,
+        shortfall: projectedShortfall,
+        suggestedBid,
+        myOfferId: p.myOfferId || null
+      };
+    }
+
+    return null;
+  }
+
+  function scanMarketBidRisks(market = []) {
+    const list = [];
+    for (const p of (market || [])) {
+      const r = checkBidRisk(p);
+      if (r) list.push(r);
+    }
+    list.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
+      return (b.shortfall || 0) - (a.shortfall || 0);
+    });
+    return list;
+  }
+
   // Fallback / Rule-based local analysis & Automation Planner
   function analyzeFallback({ budget, squad, startingXI, bench, market, formation }) {
     const isDe = globalThis.KB?.i18n?.getLang() === "de";
@@ -4734,6 +4841,28 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
     const buyRecs = [];
     const sellRecs = [];
     const holdRecs = [];
+    const bidRiskAlerts = scanMarketBidRisks(market);
+
+    // 0. Check active bids that fell below Market Value or are at risk after 22:00 CET update
+    bidRiskAlerts.forEach((r) => {
+      if (r.severity === "critical") {
+        alerts.push({
+          severity: "critical",
+          type: "market",
+          message: isDe
+            ? `🚨 Gebot unter Marktwert! Dein Gebot für ${r.playerName} (${KB.ui.money(r.currentBid)}) liegt €${Math.round(r.shortfall).toLocaleString()} UNTER dem aktuellen Marktwert (${KB.ui.money(r.marketValue)}) und wird von Kickbase abgelehnt! Erhöhe mindestens auf ${KB.ui.money(r.suggestedBid)}.`
+            : `🚨 Bid Below Market Value! Your bid for ${r.playerName} (${KB.ui.money(r.currentBid)}) is €${Math.round(r.shortfall).toLocaleString()} BELOW current Market Value (${KB.ui.money(r.marketValue)}) and will be rejected by Kickbase! Raise to at least ${KB.ui.money(r.suggestedBid)}.`
+        });
+      } else {
+        alerts.push({
+          severity: "warning",
+          type: "market",
+          message: isDe
+            ? `⚠️ 22:00-Uhr-Marktwert-Risiko: ${r.playerName} läuft nach dem nächsten Marktwert-Update ab (+${KB.ui.money(r.change24h)}/Tag). Dein Gebot (${KB.ui.money(r.currentBid)}) droht unter den neuen MW (~${KB.ui.money(r.projectedMv)}) zu fallen!`
+            : `⚠️ 22:00 CET MV Update Risk: ${r.playerName} expires after the next market value update (+${KB.ui.money(r.change24h)}/day). Your bid (${KB.ui.money(r.currentBid)}) risks falling below the new MW (~${KB.ui.money(r.projectedMv)}) and being rejected!`
+        });
+      }
+    });
 
     // 1. Optimize formation & Starting XI across all 10 legal formations
     const bestLineup = computeBestFormationAndLineup(squad, formation);
@@ -4947,9 +5076,12 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
         return scoreB - scoreA;
       });
 
+    const nextUpdateMs = getNextMvUpdateMs();
     hotBuys.slice(0, 6).forEach((p) => {
       const basePrice = Math.ceil(p.price || p.marketValue || 0);
       const mwGain = Math.max(0, Math.round(p.change24h || 0));
+      const expMs = getExpiryMs(p);
+      const crossesMvUpdate = expMs !== null && expMs > nextUpdateMs;
       // Smart recommended bid: basePrice + 1× 24h MW increase so you win the flip and cover the 22:00 CET update
       const smartOverbid = Math.ceil(basePrice + mwGain);
       const affordable = basePrice <= maxBidPower;
@@ -4961,6 +5093,7 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
         marketValue: p.marketValue,
         recommendedBid: smartOverbid,
         recommendedBid2x: Math.ceil(basePrice + 2 * mwGain),
+        crossesMvUpdate,
         avgPoints: p.avgPoints,
         trend: p.change24h,
         prob: p.prob,
@@ -4969,8 +5102,8 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
         affordable,
         myOfferPrice: p.myOfferPrice || 0,
         reason: isDe
-          ? `🤖 Kickbase-Angebot · Steigt um ${KB.ui.signedMoney(p.change24h)}/Tag (Ø ${p.avgPoints} Pkt). Empfohlenes Auto-Gebot: ${KB.ui.money(smartOverbid)} (MW + 1× Tagesanstieg).`
-          : `🤖 Kickbase Listing · Rising ${KB.ui.signedMoney(p.change24h)}/day (avg ${p.avgPoints} pts). Smart Auto-Bid: ${KB.ui.money(smartOverbid)} (MW + 1× daily gain).`,
+          ? `🤖 Kickbase-Angebot · Steigt um ${KB.ui.signedMoney(p.change24h)}/Tag (Ø ${p.avgPoints} Pkt).${crossesMvUpdate ? " ⏰ Läuft nach 22:00-Uhr-Update ab → mindestens MW + 1× Tagesanstieg bieten!" : ""} Empfohlenes Gebot: ${KB.ui.money(smartOverbid)}.`
+          : `🤖 Kickbase Listing · Rising ${KB.ui.signedMoney(p.change24h)}/day (avg ${p.avgPoints} pts).${crossesMvUpdate ? " ⏰ Expires after 22:00 CET update → bid at least MW + 1× daily gain so it won't fall below MW!" : ""} Smart Auto-Bid: ${KB.ui.money(smartOverbid)}.`,
       });
     });
 
@@ -4990,6 +5123,7 @@ OFFICIAL KICKBASE RULES & STRATEGY DIRECTIVES:
       buyRecommendations: buyRecs,
       sellRecommendations: sellRecs,
       holdRecommendations: holdRecs,
+      bidRiskAlerts,
       automationMeta: {
         teamValue,
         maxCredit,
@@ -5110,6 +5244,7 @@ You must return a valid JSON object strictly matching this schema:
 }`;
 
     const kickbaseOnlyMarket = market.filter((p) => !p.seller && !p.isMine);
+    const activeBidRisksPrompt = scanMarketBidRisks(market);
 
     const userPrompt = `Here is my current Kickbase team and league state:
 - Current Budget: €${Math.round(budget).toLocaleString()} (Budget < 0 penalty: 0 points for spieltag if not >= 0 at Friday kickoff)
@@ -5119,7 +5254,10 @@ ${startingXI.map((p) => `  * [ID: ${p.id}] ${p.name} | Pos: ${p.position} | Stat
 
 - Current Bench (${bench.length} players):
 ${bench.map((p) => `  * [ID: ${p.id}] ${p.name} | Pos: ${p.position} | Status: ${p.status} (code: ${p.rawStatus}) | MV: €${p.marketValue.toLocaleString()} | 24h Trend: €${(p.change24h || 0).toLocaleString()} | Avg Pts: ${p.avgPoints}`).join("\n")}
-
+${activeBidRisksPrompt.length ? `
+- URGENT ACTIVE BID WARNINGS (Bids below current Market Value or at risk after 22:00 CET update):
+${activeBidRisksPrompt.map((r) => `  * ${r.severity === "critical" ? "CRITICAL BELOW MW" : "22:00 UPDATE RISK"}: ${r.playerName} (${r.position}) | My Bid: €${r.currentBid.toLocaleString()} | Current MV: €${r.marketValue.toLocaleString()} | 24h Trend: €${r.change24h.toLocaleString()} | Suggested Safe Bid: €${r.suggestedBid.toLocaleString()}`).join("\n")}
+` : ""}
 - Available Kickbase-Listed Players on Transfer Market (${kickbaseOnlyMarket.length} players; rival manager listings excluded):
 ${kickbaseOnlyMarket.slice(0, 25).map((p) => `  * [ID: ${p.id}] ${p.name} | Pos: ${p.position} | Status: ${p.status} | Price/MV: €${p.marketValue.toLocaleString()} | 24h Trend: €${(p.change24h || 0).toLocaleString()} | Avg Pts: ${p.avgPoints} | Seller: Kickbase`).join("\n")}
 
@@ -5208,10 +5346,18 @@ Analyze my squad strictly under Kickbase rules:
     }
 
     const parsed = JSON.parse(text);
-    // Merge deterministic automation & cash-cow safeguards from local engine so rising rehab players (e.g. Stage +300k/d) are never falsely marked as declining assets
+    // Merge deterministic automation, bid-risk, & cash-cow safeguards from local engine
     const localPlan = analyzeFallback({ budget, squad, startingXI, bench, market, formation });
     if (!parsed.holdRecommendations || !parsed.holdRecommendations.length) {
       parsed.holdRecommendations = localPlan.holdRecommendations;
+    }
+    parsed.bidRiskAlerts = localPlan.bidRiskAlerts || [];
+    // Ensure critical/warning under-MV bid alerts are always present at the top of alerts
+    if (localPlan.bidRiskAlerts && localPlan.bidRiskAlerts.length) {
+      const existingAlerts = Array.isArray(parsed.alerts) ? parsed.alerts : [];
+      const localBidAlerts = (localPlan.alerts || []).filter((a) => a.type === "market");
+      const missingBidAlerts = localBidAlerts.filter((la) => !existingAlerts.some((ea) => ea.message && ea.message.includes(la.message.slice(0, 22))));
+      parsed.alerts = [...missingBidAlerts, ...existingAlerts];
     }
     parsed.automationMeta = localPlan.automationMeta;
     parsed.expectedAvgPoints = localPlan.expectedAvgPoints;
@@ -5354,6 +5500,10 @@ Analyze my squad strictly under Kickbase rules:
     analyzeFallback,
     computeBestFormationAndLineup,
     scorePlayerForLineup,
+    getNextMvUpdateMs,
+    getExpiryMs,
+    checkBidRisk,
+    scanMarketBidRisks,
     chat,
     FORMATIONS,
     parseFormation,
@@ -6504,7 +6654,29 @@ Analyze my squad strictly under Kickbase rules:
         <button class="btn sm primary" id="team-goto-live" style="background:${isLiveNow ? "#10b981" : "#3b82f6"};border-color:${isLiveNow ? "#10b981" : "#3b82f6"};white-space:nowrap">${ui.icon("live_tv")} ${isLiveNow ? t("View Live Match Center ↗") : t("View Matchday Center ↗")}</button>
       </div>` : "";
 
+    const teamBidRisks = KB.ai.scanMarketBidRisks ? KB.ai.scanMarketBidRisks(market) : [];
+    const teamCritBids = teamBidRisks.filter((r) => r.severity === "critical");
+    const teamWarnBids = teamBidRisks.filter((r) => r.severity === "warning");
+    const bidRiskBannerHtml = teamBidRisks.length ? `
+      <div class="alert ${teamCritBids.length ? "error" : "warn"}" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin:0 0 16px;background:${teamCritBids.length ? "rgba(239,68,68,0.14)" : "rgba(245,158,11,0.12)"};border-color:${teamCritBids.length ? "rgba(239,68,68,0.45)" : "rgba(245,158,11,0.4)"}">
+        <div style="display:flex;align-items:center;gap:10px;flex:1">
+          <span style="font-size:20px">${teamCritBids.length ? "🚨" : "⚠️"}</span>
+          <div>
+            <b>${teamCritBids.length
+              ? `${teamCritBids.length} Active Bid${teamCritBids.length === 1 ? "" : "s"} BELOW Current Marktwert (Will Be Rejected!)`
+              : `${teamWarnBids.length} Active Bid${teamWarnBids.length === 1 ? "" : "s"} At Risk After 22:00 CET Marktwert Update`}</b>
+            <div style="font-size:12px;color:#e5e7eb;margin-top:2px">
+              ${teamBidRisks.map((r) => r.severity === "critical"
+                ? `<b>${esc(r.playerName)}</b>: Bid ${money(r.currentBid)} &lt; MW ${money(r.marketValue)} (-${money(r.shortfall)})`
+                : `<b>${esc(r.playerName)}</b>: Bid ${money(r.currentBid)} vs est. post-22:00 MW ${money(r.projectedMv)}`).join(" · ")}
+            </div>
+          </div>
+        </div>
+        <button class="btn sm primary" id="team-goto-market-bids" style="background:${teamCritBids.length ? "#ef4444" : "#f59e0b"};border-color:${teamCritBids.length ? "#ef4444" : "#f59e0b"};white-space:nowrap">${ui.icon("gavel")} Fix Bids on Transfermarkt ↗</button>
+      </div>` : "";
+
     el.innerHTML = ui.pageHead(ctx.name, "My team", "Your live squad, Starting XI, budget, and real-time matchday performance.")
+      + bidRiskBannerHtml
       + matchdayBannerHtml
       + bonusBannerHtml
       + ui.kpis(cards)
@@ -6527,6 +6699,7 @@ Analyze my squad strictly under Kickbase rules:
       renderPage();
     });
     el.querySelector("#team-goto-live")?.addEventListener("click", () => goto("live"));
+    el.querySelector("#team-goto-market-bids")?.addEventListener("click", () => goto("market"));
 
     function renderAdvisorBanner() {
       if (!hasAiAdvisorAccess()) return;
@@ -11932,6 +12105,13 @@ Analyze my squad strictly under Kickbase rules:
             const hasBid = Boolean(r.myOfferId || r.myOfferPrice);
             if (hasBid) {
               const bidVal = r.myOfferPrice ? money(r.myOfferPrice) : t("Active");
+              const risk = KB.ai.checkBidRisk ? KB.ai.checkBidRisk(r) : null;
+              if (risk && risk.severity === "critical") {
+                return `<button class="btn sm" style="height:23px;padding:0 7px;font-size:11px;border-color:rgba(239,68,68,0.75);background:rgba(239,68,68,0.2);color:#fca5a5;font-weight:700" title="🚨 Bid (${money(r.myOfferPrice)}) is ${money(risk.shortfall)} BELOW current MW (${money(r.marketValue)})! Kickbase will reject it unless raised.">🚨 ${bidVal} (&lt;MW)</button>`;
+              }
+              if (risk && risk.severity === "warning") {
+                return `<button class="btn sm" style="height:23px;padding:0 7px;font-size:11px;border-color:rgba(245,158,11,0.65);background:rgba(245,158,11,0.16);color:#fcd34d;font-weight:700" title="⚠️ Expires after 22:00 CET MV update! Est. MW ${money(risk.projectedMv)} vs your bid ${money(r.myOfferPrice)}.">⚠️ ${bidVal}</button>`;
+              }
               return `<button class="btn sm" style="height:23px;padding:0 7px;font-size:11px;border-color:rgba(16,185,129,0.5);background:rgba(16,185,129,0.14);color:#34d399;font-weight:700" title="${t("Active bid:")} ${money(r.myOfferPrice || 0)} – ${t("Click to update or withdraw")}">✏️ ${bidVal}</button>`;
             }
             return `<button class="btn primary sm" style="height:23px;padding:0 8px;font-size:11px">${ui.icon("gavel")} ${t("Bid")}</button>`;
@@ -13459,12 +13639,29 @@ Analyze my squad strictly under Kickbase rules:
       return;
     }
 
-    box.innerHTML = ui.kpis([
+    const mktBidRisks = KB.ai.scanMarketBidRisks ? KB.ai.scanMarketBidRisks(mine) : [];
+    const mktCritRisks = mktBidRisks.filter((r) => r.severity === "critical");
+    const mktRiskAlertHtml = mktBidRisks.length ? `
+      <div class="alert ${mktCritRisks.length ? "error" : "warn"}" style="margin:0 0 14px;background:${mktCritRisks.length ? "rgba(239,68,68,0.15)" : "rgba(245,158,11,0.13)"};border-color:${mktCritRisks.length ? "rgba(239,68,68,0.45)" : "rgba(245,158,11,0.4)"}">
+        <div style="font-weight:700;margin-bottom:4px">
+          ${mktCritRisks.length
+            ? `🚨 ${mktCritRisks.length} active bid${mktCritRisks.length === 1 ? "" : "s"} currently BELOW Marktwert — Kickbase will reject at auction end!`
+            : `⚠️ ${mktBidRisks.length} active bid${mktBidRisks.length === 1 ? "" : "s"} at risk after the 22:00 CET (1:00 PM PST) Marktwert update!`}
+        </div>
+        <div style="font-size:12px;color:#e5e7eb">
+          ${mktBidRisks.map((r) => r.severity === "critical"
+            ? `• <b>${esc(r.playerName)}</b>: Your bid ${money(r.currentBid)} is <b>${money(r.shortfall)} below</b> current MW (${money(r.marketValue)}) → raise to at least <b>${money(r.suggestedBid)}</b>.`
+            : `• <b>${esc(r.playerName)}</b>: Auction ends after 22:00 CET (+${money(r.change24h)}/d). Bid ${money(r.currentBid)} may drop below new MW (~${money(r.projectedMv)}).`).join("<br>")}
+        </div>
+      </div>` : "";
+
+    box.innerHTML = mktRiskAlertHtml + ui.kpis([
       { label: "Budget", value: money(budget) },
       { label: "Open bids", value: String(mine.length), sub: `${money(open)} ${t("in total")}` },
       { label: "If all bids win", value: money(after), delta: after < 0 ? t("below zero") : "", tone: "down" },
     ]) + ((mine.length || expiredBids.length) ? ui.section("My bids", mine.length ? "sorted by soonest transfer window end" : "recent bid status") + `<div class="card">${mine.map((p) => {
         const exp = formatTransferExpiry(p);
+        const risk = KB.ai.checkBidRisk ? KB.ai.checkBidRisk(p) : null;
         const expHtml = exp ? `
           <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${exp.bg};border:1px solid ${exp.border};color:${exp.color};font-size:11.5px;font-weight:600" title="${t("Transfer window closes")} ${esc(exp.clockStr)} – ${t("player is unavailable after")}">
             <span>⏱️ ${t("Window ends in")} <b>${esc(exp.durationStr)}</b></span>
@@ -13473,21 +13670,26 @@ Analyze my squad strictly under Kickbase rules:
             <span style="font-size:10.5px;opacity:0.8;font-weight:500">(${t("unavailable after")})</span>
           </div>
         ` : "";
+        const riskBadge = risk ? (risk.severity === "critical"
+          ? `<div style="font-size:11px;color:#fca5a5;font-weight:700;margin-top:3px">🚨 BELOW MW (-${money(risk.shortfall)}) — Kickbase will reject! Raise to ≥ ${money(risk.suggestedBid)}</div>`
+          : `<div style="font-size:11px;color:#fcd34d;font-weight:600;margin-top:3px">⚠️ Crosses 22:00 CET update (+${money(risk.change24h)}/d) → est. MW ${money(risk.projectedMv)}</div>`) : "";
         return `
-        <div class="bid-row" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+        <div class="bid-row" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;${risk ? (risk.severity === "critical" ? "border-left:3px solid #ef4444;background:rgba(239,68,68,0.07)" : "border-left:3px solid #f59e0b;background:rgba(245,158,11,0.05)") : ""}">
           <div style="display:flex;align-items:center;gap:10px;min-width:220px;flex:1;cursor:pointer" data-view-player="${p.id}" title="Click to view player stats & MW history">
             ${ui.pawn(p, 32, { showPos: false })}
             <div>
               <div><b style="text-decoration:underline;text-decoration-color:rgba(255,255,255,0.25)">${esc(p.name)}</b> ${ui.pos(p.position)} <span class="muted" style="font-size:11.5px;margin-left:6px">${ui.int(p.totalPoints)} ${t("pts")} · ${ui.int(p.gamesPlayed ?? 0)} ${t("games")}</span></div>
               ${p.seller ? `<div style="font-size:11px;color:#f87171;margin-top:2px">👤 ${t("Seller")}: ${esc(p.seller)}</div>` : `<div style="font-size:11px;color:var(--muted);margin-top:2px">🏪 Kickbase Transfermarkt${p.offers ? ` · ${p.offers} ${p.offers === 1 ? t("bid") : t("bids")}` : ""}</div>`}
+              ${riskBadge}
             </div>
           </div>
           ${expHtml}
-          <div style="display:flex;align-items:center;gap:10px">
+          <div style="display:flex;align-items:center;gap:8px">
             <div style="text-align:right;margin-right:4px">
-              <div>${t("Your bid")}: <b class="num" style="color:#10b981">${money(p.myOfferPrice)}</b></div>
+              <div>${t("Your bid")}: <b class="num" style="color:${risk && risk.severity === "critical" ? "#f87171" : (risk ? "#fbbf24" : "#10b981")}">${money(p.myOfferPrice)}</b></div>
               <div class="muted num" style="font-size:11px">${t("MW")} ${money(p.marketValue)}</div>
             </div>
+            ${risk ? `<button class="btn primary sm" data-fix-bid="${p.id}" data-fix-val="${risk.suggestedBid}" style="background:${risk.severity === "critical" ? "#ef4444" : "#f59e0b"};border-color:${risk.severity === "critical" ? "#ef4444" : "#f59e0b"}" title="Raise bid immediately to ${ui.moneyFull(risk.suggestedBid)}">⚡ ${money(risk.suggestedBid)}</button>` : ""}
             <button class="btn primary sm" data-edit-bid="${p.id}">${ui.icon("edit")} ${t("Update bid")}</button>
             <button class="btn sm" data-wd="${p.id}">${ui.icon("undo")} ${t("Withdraw")}</button>
           </div>
@@ -13531,6 +13733,27 @@ Analyze my squad strictly under Kickbase rules:
     }
     box.querySelectorAll("[data-view-player]").forEach((el) => el.addEventListener("click", () => openPlayerModal(ctx, el.dataset.viewPlayer, { budget, market, squad })));
     box.querySelectorAll("[data-edit-bid]").forEach((b) => b.addEventListener("click", () => openPlayerModal(ctx, market.find((p) => p.id === b.dataset.editBid), { budget, market, squad })));
+    box.querySelectorAll("[data-fix-bid]").forEach((b) => b.addEventListener("click", async () => {
+      const p = market.find((x) => x.id === b.dataset.fixBid);
+      const newVal = Math.floor(Number(b.dataset.fixVal || 0));
+      if (!p || !(newVal > 0)) return;
+      b.disabled = true;
+      b.innerHTML = `<div class="spinner"></div>`;
+      try {
+        if (!settings().bidding) {
+          setSetting("bidding", true);
+          try { renderBiddingSetting(); } catch (_) {}
+        }
+        const actionFn = () => S.api.updateOffer(ctx.l, p.id, newVal, p.myOfferId, Number(p.myOfferPrice || 0), p);
+        if (await runOnce(`fixbid-${p.id}-${newVal}`, actionFn, `Bid for ${p.name} raised to ${money(newVal)}!`)) {
+          p.myOfferPrice = newVal;
+        }
+      } catch (err) {
+        ui.toast(err.message || "Could not update bid", "error");
+        b.disabled = false;
+        b.textContent = `⚡ ${money(newVal)}`;
+      }
+    }));
     box.querySelectorAll("[data-wd]").forEach((b) => b.addEventListener("click", () => withdrawDialog(ctx, market.find((p) => p.id === b.dataset.wd))));
     box.querySelectorAll("[data-dismiss-exp]").forEach((b) => b.addEventListener("click", () => {
       const pid = b.dataset.dismissExp;
@@ -15434,8 +15657,12 @@ Analyze my squad strictly under Kickbase rules:
           : `Yes, bid ${ui.moneyFull(v)} for ${p.name}`;
         const after = budget - v;
         const diffFromCurrent = isUpdate && currentBid > 0 ? (v - currentBid) : 0;
+        const expMs = KB.ai.getExpiryMs ? KB.ai.getExpiryMs(p) : null;
+        const crosses22 = expMs !== null && KB.ai.getNextMvUpdateMs && expMs > KB.ai.getNextMvUpdateMs();
+        const postUpdateMv = base + (crosses22 && mwInc1x > 0 ? mwInc1x : 0);
         body.querySelector("#bid-info").innerHTML =
-          (v < base ? ui.alert("warn", `${ui.icon("warning")}<span>Your bid is below the market value – Kickbase will most likely reject it.</span>`) : "")
+          (v < base ? ui.alert("error", `${ui.icon("error")}<span><b>Below current Market Value!</b> Kickbase will reject a bid below ${money(base)}.</span>`) : "")
+          + (v >= base && crosses22 && mwInc1x > 0 && v < postUpdateMv ? ui.alert("warn", `${ui.icon("warning")}<span><b>22:00 CET Marktwert Update Risk:</b> This auction ends after the next nightly MV update (+${money(mwInc1x)}/d). If MV rises to ~${money(postUpdateMv)}, a bid of ${money(v)} will fall below MW and be rejected!</span>`) : "")
           + (isUpdate && currentBid > 0 ? `<p style="margin:6px 0 2px;font-size:12.5px">Current bid <b>${money(currentBid)}</b> → New bid <b>${money(v)}</b> <span style="color:${diffFromCurrent > 0 ? "#fbbf24" : (diffFromCurrent < 0 ? "#34d399" : "var(--muted)")}">(${diffFromCurrent === 0 ? "unchanged" : signedMoney(diffFromCurrent)})</span></p>` : "")
           + `<p style="margin:4px 0 8px">Budget now <b>${money(budget)}</b> → if the bid wins <b class="${after < 0 ? "down" : ""}">${money(after)}</b></p>`
           + (after < 0 ? ui.alert("error", "This bid would push your budget below zero. Kickbase may block your lineup until you are back in the plus.") : "");
@@ -18982,8 +19209,55 @@ Analyze my squad strictly under Kickbase rules:
       const unlistedBench = squad.filter((p) => !recStarterSet.has(p.id) && !p.isListed);
       const kbBuys = (aiData.buyRecommendations || []).filter((b) => b.isKickbase !== false && b.affordable !== false && !b.myOfferPrice);
       const holdList = aiData.holdRecommendations || [];
+      const liveBidRisks = KB.ai.scanMarketBidRisks ? KB.ai.scanMarketBidRisks(market) : (aiData.bidRiskAlerts || []);
+      const critBidRisks = liveBidRisks.filter((r) => r.severity === "critical");
 
       contentEl.innerHTML = `
+        ${liveBidRisks.length ? `
+        <!-- 🚨 Active Bids Below / At Risk of Marktwert -->
+        <div style="background:${critBidRisks.length ? "rgba(239,68,68,0.12)" : "rgba(245,158,11,0.11)"};border:1px solid ${critBidRisks.length ? "rgba(239,68,68,0.45)" : "rgba(245,158,11,0.4)"};border-radius:var(--radius);padding:16px 18px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+            <div style="font-weight:800;font-size:15.5px;color:${critBidRisks.length ? "#fca5a5" : "#fcd34d"}">
+              ${critBidRisks.length
+                ? `🚨 ${critBidRisks.length} Active Bid${critBidRisks.length === 1 ? "" : "s"} Below Marktwert (Will Be Rejected!)`
+                : `⚠️ ${liveBidRisks.length} Active Bid${liveBidRisks.length === 1 ? "" : "s"} At Risk After 22:00 CET Marktwert Update`}
+            </div>
+            <span class="pill ${critBidRisks.length ? "down" : "warn"}" style="font-size:11px">Kickbase checks MW at auction end</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px">
+            ${liveBidRisks.map((r) => {
+              const mp = market.find((x) => x.id === r.playerId) || { id: r.playerId, name: r.playerName, position: r.position, color: KB.playerColor(r.playerId, r.playerName) };
+              const exp = formatTransferExpiry(mp);
+              const isCrit = r.severity === "critical";
+              return `
+              <div style="background:rgba(15,20,30,0.75);border:1px solid ${isCrit ? "rgba(239,68,68,0.45)" : "rgba(245,158,11,0.4)"};border-left:3px solid ${isCrit ? "#ef4444" : "#f59e0b"};border-radius:10px;padding:10px 12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    ${ui.pawn(mp, 30)}
+                    <div>
+                      <b>${esc(r.playerName)}</b> ${ui.pos(r.position)}
+                      <div style="font-size:11px;color:var(--muted)">${exp ? `⏱️ Ends in ${esc(exp.durationStr)} (${esc(exp.clockStr)})` : ""}</div>
+                    </div>
+                  </div>
+                  <div style="text-align:right">
+                    <div class="num" style="font-weight:700;color:${isCrit ? "#f87171" : "#fbbf24"}">Bid: ${money(r.currentBid)}</div>
+                    <div class="muted num" style="font-size:11px">MW: ${money(r.marketValue)}${r.change24h > 0 ? ` (+${money(r.change24h)}/d)` : ""}</div>
+                  </div>
+                </div>
+                <div style="font-size:11.5px;color:${isCrit ? "#fca5a5" : "#fde68a"};margin:6px 0 8px">
+                  ${isCrit
+                    ? `🚨 Currently <b>${money(r.shortfall)} below</b> Marktwert — Kickbase will reject unless raised to at least <b>${money(r.suggestedBid)}</b>.`
+                    : `⚠️ Crosses 22:00 CET update — projected MW ~<b>${money(r.projectedMv)}</b>. Raise bid to stay above MW.`}
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:6px">
+                  <button class="btn sm primary" data-adv-fix-bid="${r.playerId}" data-fix-val="${r.suggestedBid}" style="height:26px;padding:0 9px;font-size:11px;background:${isCrit ? "#ef4444" : "#f59e0b"};border-color:${isCrit ? "#ef4444" : "#f59e0b"}">⚡ Raise to ${money(r.suggestedBid)}</button>
+                  <button class="btn sm" data-adv-bid="${r.playerId}" style="height:26px;padding:0 8px;font-size:11px">${ui.icon("edit")} Custom</button>
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+        </div>` : ""}
+
         <!-- ⚡ Kickbase Game Automation / Auto-Pilot Control Panel -->
         <div style="background:linear-gradient(135deg, rgba(16,185,129,0.10), rgba(59,130,246,0.10));border:1px solid rgba(16,185,129,0.35);border-radius:var(--radius);padding:18px;margin-bottom:20px">
           <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:14px">
@@ -19157,6 +19431,9 @@ Analyze my squad strictly under Kickbase rules:
                 const bCol = bp.color || KB.playerColor(bp);
                 const autoBidVal = computeBidPriceForMode(b, autoBidMode);
                 const hasMyBid = Number(bp.myOfferPrice || b.myOfferPrice || 0) > 0;
+                const expMs = KB.ai.getExpiryMs ? KB.ai.getExpiryMs(bp) : null;
+                const crosses22 = Boolean(b.crossesMvUpdate || (expMs !== null && KB.ai.getNextMvUpdateMs && expMs > KB.ai.getNextMvUpdateMs()));
+                const bRisk = hasMyBid && KB.ai.checkBidRisk ? KB.ai.checkBidRisk(bp) : null;
                 return `
                 <div class="rec-item" style="border-left:3px solid ${bCol}">
                   <div class="head" style="display:flex;align-items:center;justify-content:space-between">
@@ -19164,7 +19441,7 @@ Analyze my squad strictly under Kickbase rules:
                       ${ui.pawn(bp, 32)}
                       <div>
                         <b>${esc(b.playerName)}</b> ${ui.pos(b.position)}
-                        <div style="font-size:10.5px;color:var(--muted)">${b.seller ? `👤 ${esc(b.seller)}` : "🤖 Kickbase"}</div>
+                        <div style="font-size:10.5px;color:var(--muted)">🤖 Kickbase${crosses22 ? ` · <span style="color:#fbbf24" title="Auction ends after 22:00 CET Marktwert update — bid at least MW + 1× 24h gain!">⏰ &gt;22:00 CET</span>` : ""}</div>
                       </div>
                     </div>
                     <span class="up num">${signedMoney(b.trend || 0)}/d</span>
@@ -19174,7 +19451,9 @@ Analyze my squad strictly under Kickbase rules:
                     <span class="muted" style="font-size:12px">MV: ${money(b.price)} · Ø ${b.avgPoints || "–"} pts</span>
                     <div style="display:flex;gap:6px;align-items:center">
                       ${hasMyBid
-                        ? `<span class="pill up" style="font-size:11px">✓ Bid: ${money(bp.myOfferPrice || b.myOfferPrice)}</span>`
+                        ? (bRisk
+                            ? `<button class="btn sm primary" data-adv-fix-bid="${b.playerId}" data-fix-val="${bRisk.suggestedBid}" style="height:26px;padding:0 8px;font-size:11px;background:${bRisk.severity === "critical" ? "#ef4444" : "#f59e0b"};border-color:${bRisk.severity === "critical" ? "#ef4444" : "#f59e0b"}">${bRisk.severity === "critical" ? "🚨" : "⚠️"} Raise → ${money(bRisk.suggestedBid)}</button>`
+                            : `<span class="pill up" style="font-size:11px">✓ Bid: ${money(bp.myOfferPrice || b.myOfferPrice)}</span>`)
                         : `<button class="btn sm primary" data-adv-instant-bid="${b.playerId}" data-bid-val="${autoBidVal}" style="height:26px;padding:0 8px;font-size:11px;background:#10b981;border-color:#10b981" title="1-click place bid of ${ui.moneyFull(autoBidVal)}">⚡ ${money(autoBidVal)}</button>`}
                       <button class="btn sm" data-adv-bid="${b.playerId}" style="height:26px;padding:0 8px;font-size:11px">${ui.icon("gavel")} ${t("Custom")}</button>
                     </div>
@@ -19461,6 +19740,41 @@ Analyze my squad strictly under Kickbase rules:
         ui.toast("Daily Auto-Pilot finished!", "ok");
         btn.disabled = false;
         btn.innerHTML = `${ui.icon("bolt")} ${t("Run Daily Auto-Pilot")}`;
+      });
+
+      // 1-Click Raise Under-MV / At-Risk Bid buttons (updates in-place without reloading page or AI)
+      contentEl.querySelectorAll("[data-adv-fix-bid]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const pid = btn.dataset.advFixBid;
+          const newVal = Math.floor(Number(btn.dataset.fixVal || 0));
+          const p = market.find((x) => x.id === pid);
+          if (!p || !(newVal > 0)) return;
+          btn.disabled = true;
+          btn.innerHTML = `<div class="spinner"></div>`;
+          try {
+            if (!settings().bidding) {
+              setSetting("bidding", true);
+              try { renderBiddingSetting(); } catch (_) {}
+            }
+            const prevBid = Number(p.myOfferPrice || 0);
+            const res = await runOnce(`adv-fixbid-${p.id}-${newVal}`, () => S.api.updateOffer(ctx.l, p.id, newVal, p.myOfferId, prevBid, p), `Bid for ${p.name} raised to ${money(newVal)}!`, { reload: false });
+            if (res) {
+              p.myOfferPrice = newVal;
+              const newOid = res?.ofi || res?.oid || res?.id || res?.i;
+              if (newOid) p.myOfferId = String(newOid);
+              const rec = (aiData.buyRecommendations || []).find((r) => r.playerId === pid);
+              if (rec) rec.myOfferPrice = newVal;
+              renderAdvisorContent();
+            } else {
+              btn.disabled = false;
+              btn.textContent = `⚡ Raise to ${money(newVal)}`;
+            }
+          } catch (err) {
+            ui.toast(err.message || "Could not raise bid", "error");
+            btn.disabled = false;
+            btn.textContent = `⚡ Raise to ${money(newVal)}`;
+          }
+        });
       });
 
       // Individual 1-Click Instant Bid buttons on Buy cards (updates card in-place without reloading page or AI)
