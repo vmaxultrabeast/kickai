@@ -5428,10 +5428,29 @@ Analyze my squad strictly under Kickbase rules:
     const systemPrompt = `You are the manager's personal Kickbase Coach. ${langInstruction} Answer questions using deep Bundesliga knowledge and official Kickbase rules. Keep answers tactical, actionable, concise, and focused on maximizing money and points.\n\n${KICKBASE_RULES}`;
 
     const kbChatMarket = (context.market || []).filter((p) => !p.seller && !p.isMine);
+    const nextUpdMs = getNextMvUpdateMs();
+    const myActiveBids = (context.market || []).filter((p) => Number(p.myOfferPrice || 0) > 0);
+    const formatExpiryTag = (p) => {
+      const expMs = getExpiryMs(p);
+      if (expMs === null) return "expiry unknown";
+      const hrs = Math.max(0, (expMs - Date.now()) / 3600000);
+      return `ends in ${hrs.toFixed(1)}h (${expMs > nextUpdMs ? "AFTER 22:00 CET update" : "BEFORE 22:00 CET update"})`;
+    };
+    const activeBidsText = myActiveBids.length
+      ? myActiveBids.map((p) => {
+          const r = checkBidRisk(p);
+          const tag = r
+            ? (r.severity === "critical" ? `🚨 BELOW MW by €${Math.round(r.shortfall).toLocaleString()} (raise to >= €${Math.round(r.suggestedBid).toLocaleString()})` : `⚠️ 22:00 CET RISK (est. MW €${Math.round(r.projectedMv).toLocaleString()})`)
+            : "✅ SAFE";
+          return `  * ${p.name} (${p.position}) | My Bid: €${Math.round(p.myOfferPrice).toLocaleString()} | Current MW: €${Math.round(p.marketValue || 0).toLocaleString()} | 24h Trend: €${Math.round(p.change24h || 0).toLocaleString()} | ${formatExpiryTag(p)} | Status: ${tag}`;
+        }).join("\n")
+      : "  (No open bids currently)";
     const contextText = `Context:
 - Current Budget: €${Math.round(context.budget || 0).toLocaleString()}
-- Squad: ${context.squad.map((p) => `${p.name} (${p.position}, ${p.status}, €${(p.marketValue/1e6).toFixed(2)}M, 24h: €${p.change24h || 0}, avg ${p.avgPoints}pts)`).join(", ")}
-- Top Kickbase-Listed Market Players (rival manager listings excluded): ${kbChatMarket.slice(0, 12).map((p) => `${p.name} (${p.position}, €${(p.marketValue/1e6).toFixed(2)}M, 24h: €${p.change24h || 0})`).join(", ")}`;
+- My Active Bids (${myActiveBids.length} open):
+${activeBidsText}
+- Squad (${(context.squad || []).length} players): ${context.squad.map((p) => `${p.name} (${p.position}, ${p.status}, €${(p.marketValue/1e6).toFixed(2)}M, 24h: €${p.change24h || 0}, avg ${p.avgPoints}pts)`).join(", ")}
+- Top Kickbase-Listed Market Players (rival manager listings excluded): ${kbChatMarket.slice(0, 15).map((p) => `${p.name} (${p.position}, MW €${(p.marketValue/1e6).toFixed(2)}M, 24h: €${p.change24h || 0}, ${formatExpiryTag(p)}${p.myOfferPrice ? `, MY BID: €${Math.round(p.myOfferPrice).toLocaleString()}` : ""})`).join(", ")}`;
 
     if (provider === "antigravity") {
       const historyTranscript = history.length
