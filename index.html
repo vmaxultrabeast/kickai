@@ -14198,8 +14198,8 @@ ${activeBidsText}
       if (typeof LigaInsider !== "undefined" && LigaInsider.getPlayerUrl) {
         return LigaInsider.getPlayerUrl(pl);
       }
-      const q = [pl.firstName, pl.lastName].filter(Boolean).join(" ").trim() || pl.name || pName;
-      return `https://www.ligainsider.de/suche/?q=${encodeURIComponent(q)}`;
+      const q = ([pl.firstName, pl.lastName].filter(Boolean).join(" ").trim() || pl.name || pName).replace(/\b(jr\.?|sr\.?|ii|iii)\b/gi, "").replace(/\s+/g, " ").trim();
+      return `https://www.ligainsider.de/search/?searchstring=${encodeURIComponent(q || "Bundesliga")}&mode=pageview&searchtype=player`;
     };
     const buildTmUrl = (pl) => {
       if (typeof LigaInsider !== "undefined" && LigaInsider.getTransfermarktUrl) {
@@ -16083,20 +16083,42 @@ ${activeBidsText}
         .trim();
     }
 
+    function stripNameSuffixes(str) {
+      return String(str || "")
+        .replace(/\b(jr\.?|sr\.?|ii|iii)\b/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
     async function resolvePlayerSlug(p) {
       if (!p) return null;
       const pid = String(p.id || "");
-      const fullName = [p.firstName, p.lastName].filter(Boolean).join(" ").trim() || String(p.name || "").trim();
+      const rawFull = [p.firstName, p.lastName].filter(Boolean).join(" ").trim() || String(p.name || "").trim();
+      const fullName = stripNameSuffixes(rawFull) || rawFull;
       const normFull = normalizeName(fullName);
       const slugs = loadSlugs();
       if (pid && slugs[`id:${pid}`]) return slugs[`id:${pid}`];
       if (normFull && slugs[`name:${normFull}`]) return slugs[`name:${normFull}`];
 
+      const STOP_WORDS = new Set(["jr", "sr", "ii", "iii", "de", "da", "do", "dos", "das", "van", "von", "der", "den", "del", "di", "el", "al", "le", "la"]);
+      const tokens = normFull.split(/\s+/).filter((tok) => tok.length >= 3 && !STOP_WORDS.has(tok));
+
       const queries = [];
-      if (fullName) queries.push(fullName);
-      if (p.name && p.name !== fullName) queries.push(p.name);
-      const last = (p.lastName || fullName.split(/\s+/).pop() || "").trim();
-      if (last && last.length >= 3 && !queries.includes(last)) queries.push(last);
+      const addQuery = (q) => {
+        const clean = String(q || "").trim();
+        if (clean.length >= 3 && !queries.includes(clean)) queries.push(clean);
+      };
+
+      addQuery(fullName);
+      // Try reversed word order (e.g. "Lukeba Castello" -> "Castello Lukeba")
+      const cleanParts = fullName.split(/\s+/).filter(Boolean);
+      if (cleanParts.length === 2) {
+        addQuery(`${cleanParts[1]} ${cleanParts[0]}`);
+      }
+      if (p.name) addQuery(stripNameSuffixes(p.name));
+      if (p.lastName) addQuery(stripNameSuffixes(p.lastName));
+      // Try individual meaningful tokens (longest first, e.g. "Castello", "Lukeba")
+      [...tokens].sort((a, b) => b.length - a.length).forEach(addQuery);
 
       for (const q of queries) {
         const searchUrl = `https://www.ligainsider.de/search/?searchstring=${encodeURIComponent(q)}&mode=pageview&searchtype=player`;
@@ -16105,12 +16127,20 @@ ${activeBidsText}
         const matches = [...html.matchAll(/<li class="search_result">\s*<a[^>]+href="(\/[a-z0-9-]+_\d+\/)"[^>]*>([\s\S]*?)<\/a>/gi)];
         if (matches.length > 0) {
           let chosen = matches[0][1];
-          if (matches.length > 1 && normFull) {
+          if (matches.length > 1 && tokens.length > 0) {
+            let bestScore = -1;
             for (const m of matches) {
               const label = normalizeName(m[2].replace(/<[^>]+>/g, " "));
-              if (label.includes(normFull) || (last && label.endsWith(normalizeName(last)))) {
+              const labelWords = new Set(label.split(/\s+/).filter(Boolean));
+              let score = 0;
+              if (label.includes(normFull)) score += 10;
+              for (const tok of tokens) {
+                if (labelWords.has(tok)) score += 4;
+                else if (label.includes(tok)) score += 1;
+              }
+              if (score > bestScore) {
+                bestScore = score;
                 chosen = m[1];
-                break;
               }
             }
           }
@@ -16271,14 +16301,14 @@ ${activeBidsText}
     function getPlayerUrl(p) {
       if (!p) return "https://www.ligainsider.de/";
       const pid = String(p.id || "");
-      const fullName = [p.firstName, p.lastName].filter(Boolean).join(" ").trim() || String(p.name || "").trim();
+      const fullName = stripNameSuffixes([p.firstName, p.lastName].filter(Boolean).join(" ").trim() || String(p.name || "").trim());
       const normFull = normalizeName(fullName);
       const slugs = loadSlugs();
       const cachedSlug = (pid && slugs[`id:${pid}`]) || (normFull && slugs[`name:${normFull}`]);
       if (cachedSlug) {
         return cachedSlug.startsWith("http") ? cachedSlug : `https://www.ligainsider.de${cachedSlug}`;
       }
-      return `https://www.ligainsider.de/suche/?q=${encodeURIComponent(fullName || "Bundesliga")}`;
+      return `https://www.ligainsider.de/search/?searchstring=${encodeURIComponent(fullName || "Bundesliga")}&mode=pageview&searchtype=player`;
     }
 
     function getTransfermarktUrl(p) {
@@ -16887,7 +16917,9 @@ ${activeBidsText}
 
       const qName = encodeURIComponent(p.name || "");
       const qNews = encodeURIComponent(`${p.name || ""} ${p.teamName || "Bundesliga"}`.trim());
-      const ligaInsiderUrl = `https://www.ligainsider.de/suche/?q=${qName}`;
+      const ligaInsiderUrl = (typeof LigaInsider !== "undefined" && LigaInsider.getPlayerUrl)
+        ? LigaInsider.getPlayerUrl(p)
+        : `https://www.ligainsider.de/search/?searchstring=${qName}&mode=pageview&searchtype=player`;
       const googleNewsUrl = `https://news.google.com/search?q=${qNews}`;
       const kickerNewsUrl = `https://www.kicker.de/suche?q=${qName}`;
 
